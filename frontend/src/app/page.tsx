@@ -2,7 +2,14 @@
 
 import React, { useCallback, useEffect, useState } from "react";
 import Link from "next/link";
-import { apiFetch, StaffRole } from "@/lib/api";
+import {
+  apiFetch,
+  AuthSession,
+  clearSession,
+  fetchVerifiedSession,
+  loginWithCredentials,
+  StaffRole,
+} from "@/lib/api";
 
 type WorkspaceTab =
   | "RECEPTION"
@@ -79,20 +86,35 @@ interface BasketCompareResponse {
   items: BasketLineResult[];
 }
 
-const TAB_TO_HEADER_ROLE: Record<WorkspaceTab, StaffRole> = {
+const ROLE_TO_DEFAULT_TAB: Record<StaffRole, WorkspaceTab> = {
   RECEPTION: "RECEPTION",
   NURSE: "NURSE",
   WORKUP_DOC: "WORKUP_DOC",
   MAIN_DOC: "MAIN_DOC",
   PHARMACIST: "PHARMACIST",
-  PRICE_COMPARATOR: "PHARMACIST",
+  ADMIN: "RECEPTION",
 };
 
-export default function ArogyaSyncWorkspacePage() {
+function isTabAllowedForRole(role: StaffRole, tab: WorkspaceTab): boolean {
+  if (role === "ADMIN") return true;
+  if (tab === "PRICE_COMPARATOR") {
+    return role === "PHARMACIST" || role === "MAIN_DOC";
+  }
+  return role === tab;
+}
+
+export default function HomePage() {
+  const [authChecking, setAuthChecking] = useState(true);
+  const [session, setSession] = useState<AuthSession | null>(null);
+  const [loginUsername, setLoginUsername] = useState("");
+  const [loginPassword, setLoginPassword] = useState("");
+  const [loginError, setLoginError] = useState("");
+  const [signingIn, setSigningIn] = useState(false);
+
   const [activeTab, setActiveTab] = useState<WorkspaceTab>("RECEPTION");
   const [clinicId, setClinicId] = useState("CLINIC-01");
-  const [queue, setQueue] = useState<QueueItem[]>([]);
   const [selectedVisitId, setSelectedVisitId] = useState<string>("");
+  const [queue, setQueue] = useState<QueueItem[]>([]);
   const [feedback, setFeedback] = useState<string>("");
   const [errorMsg, setErrorMsg] = useState<string>("");
 
@@ -107,7 +129,7 @@ export default function ArogyaSyncWorkspacePage() {
   // Nursing vitals state
   const [bpSys, setBpSys] = useState("120");
   const [bpDia, setBpDia] = useState("80");
-  const [pulse, setPulse] = useState("74");
+  const [pulse, setPulse] = useState("78");
   const [spo2, setSpo2] = useState("99");
 
   // Work-up intake state
@@ -137,23 +159,76 @@ export default function ArogyaSyncWorkspacePage() {
   const [compQty, setCompQty] = useState("15");
   const [basketResult, setBasketResult] = useState<BasketCompareResponse | null>(null);
 
+  useEffect(() => {
+    let active = true;
+    (async () => {
+      try {
+        const verified = await fetchVerifiedSession();
+        if (!active) return;
+        setSession(verified);
+        if (verified) {
+          setActiveTab(ROLE_TO_DEFAULT_TAB[verified.role]);
+          if (verified.clinic_id) setClinicId(verified.clinic_id);
+        }
+      } finally {
+        if (active) setAuthChecking(false);
+      }
+    })();
+    return () => {
+      active = false;
+    };
+  }, []);
+
   const loadQueue = useCallback(async () => {
+    if (!session) return;
     try {
-      const data = await apiFetch<{ queue: QueueItem[] }>(`/queue/${encodeURIComponent(clinicId)}`, {
-        role: "RECEPTION",
-      });
+      const data = await apiFetch<{ queue: QueueItem[] }>(
+        `/queue/${encodeURIComponent(clinicId)}`
+      );
       setQueue(data.queue);
       if (data.queue.length > 0 && !selectedVisitId) {
         setSelectedVisitId(data.queue[0].visit_id);
       }
-    } catch {
-      // Keep UI usable even before initial visits exist
+    } catch (err) {
+      if (err instanceof Error && err.message.toLowerCase().includes("session")) {
+        setSession(null);
+      }
     }
-  }, [clinicId, selectedVisitId]);
+  }, [session, clinicId, selectedVisitId]);
 
   useEffect(() => {
-    loadQueue();
-  }, [loadQueue]);
+    if (session) {
+      loadQueue();
+    }
+  }, [session, loadQueue]);
+
+  async function handleLoginSubmit(e: React.FormEvent) {
+    e.preventDefault();
+    setLoginError("");
+    setSigningIn(true);
+    try {
+      const authenticated = await loginWithCredentials(loginUsername, loginPassword);
+      setSession(authenticated);
+      setActiveTab(ROLE_TO_DEFAULT_TAB[authenticated.role]);
+      if (authenticated.clinic_id) {
+        setClinicId(authenticated.clinic_id);
+      }
+      setLoginPassword("");
+    } catch (err) {
+      setLoginError(err instanceof Error ? err.message : "Sign-in failed");
+    } finally {
+      setSigningIn(false);
+    }
+  }
+
+  function handleSignOut() {
+    clearSession();
+    setSession(null);
+    setQueue([]);
+    setSelectedVisitId("");
+    setFeedback("");
+    setErrorMsg("");
+  }
 
   function clearAlerts() {
     setFeedback("");
@@ -168,7 +243,6 @@ export default function ArogyaSyncWorkspacePage() {
         "/reception/visits",
         {
           method: "POST",
-          role: "RECEPTION",
           body: JSON.stringify({
             clinic_id: clinicId,
             uhid,
@@ -199,7 +273,6 @@ export default function ArogyaSyncWorkspacePage() {
         `/nursing/visits/${selectedVisitId}/vitals-token`,
         {
           method: "POST",
-          role: "NURSE",
           body: JSON.stringify({
             bp_systolic: Number(bpSys) || null,
             bp_diastolic: Number(bpDia) || null,
@@ -220,16 +293,18 @@ export default function ArogyaSyncWorkspacePage() {
     clearAlerts();
     if (!selectedVisitId) return setErrorMsg("Select a visit from the queue first.");
     try {
-      const res = await apiFetch<{ status: string }>(`/workup/visits/${selectedVisitId}/intake`, {
-        method: "POST",
-        role: "WORKUP_DOC",
-        body: JSON.stringify({
-          chief_complaint: complaint,
-          known_allergies: allergies,
-          mark_ready_for_doctor: true,
-        }),
-      });
-      setFeedback(`Work-up saved (${res.status})`);
+      const res = await apiFetch<{ status: string }>(
+        `/workup/visits/${selectedVisitId}/intake`,
+        {
+          method: "POST",
+          body: JSON.stringify({
+            chief_complaint: complaint,
+            known_allergies: allergies,
+            mark_ready_for_doctor: true,
+          }),
+        }
+      );
+      setFeedback(`Work-up completed (${res.status})`);
       await loadQueue();
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : "Failed to save work-up");
@@ -241,13 +316,13 @@ export default function ArogyaSyncWorkspacePage() {
     if (!selectedVisitId) return setErrorMsg("Select a visit from the queue first.");
     try {
       const res = await apiFetch<{ status: string }>(
-        `/doctor/visits/${selectedVisitId}/start-consultation`,
-        { method: "POST", role: "MAIN_DOC" }
+        `/doctor/visits/${selectedVisitId}/start-consult`,
+        { method: "POST" }
       );
       setFeedback(`Consultation started (${res.status})`);
       await loadQueue();
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : "Cannot start consultation");
+      setErrorMsg(err instanceof Error ? err.message : "Failed to start consultation");
     }
   }
 
@@ -257,10 +332,9 @@ export default function ArogyaSyncWorkspacePage() {
     if (!selectedVisitId) return setErrorMsg("Select a visit from the queue first.");
     try {
       const res = await apiFetch<{ prescription_id: string; status: string }>(
-        `/doctor/visits/${selectedVisitId}/sign-rx`,
+        `/doctor/visits/${selectedVisitId}/prescriptions`,
         {
           method: "POST",
-          role: "MAIN_DOC",
           body: JSON.stringify({
             diagnosis_icd10: icd10,
             diagnosis_text: diagnosisText,
@@ -273,7 +347,6 @@ export default function ArogyaSyncWorkspacePage() {
                 frequency_hi: freqHi,
                 duration_days: Number(durationDays) || 5,
                 schedule_class: scheduleClass,
-                max_refills_allowed: scheduleClass === "SCHEDULE_H1" || scheduleClass === "SCHEDULE_X" ? 0 : 2,
               },
             ],
           }),
@@ -289,16 +362,15 @@ export default function ArogyaSyncWorkspacePage() {
 
   async function handleFetchBilingualFhir() {
     clearAlerts();
-    if (!createdRxId) return setErrorMsg("Sign a prescription first to fetch bilingual FHIR output.");
+    if (!createdRxId) return setErrorMsg("Sign a prescription first to generate Rx ID.");
     try {
-      const data = await apiFetch<Record<string, unknown>>(
-        `/prescriptions/${createdRxId}/bilingual-fhir`,
-        { role: "MAIN_DOC" }
+      const res = await apiFetch<Record<string, unknown>>(
+        `/prescriptions/${createdRxId}/bilingual-fhir`
       );
-      setBilingualPreview(JSON.stringify(data, null, 2));
-      setFeedback("Loaded bilingual English/Hindi Rx + FHIR R4 bundle.");
+      setBilingualPreview(JSON.stringify(res, null, 2));
+      setFeedback("Loaded Bilingual Rx + HL7 FHIR R4 Bundle");
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : "Failed to load bilingual Rx");
+      setErrorMsg(err instanceof Error ? err.message : "Failed to fetch FHIR bundle");
     }
   }
 
@@ -306,12 +378,11 @@ export default function ArogyaSyncWorkspacePage() {
     e.preventDefault();
     clearAlerts();
     try {
-      const data = await apiFetch<{ prescriptions: RxRecord[] }>(
-        `/pharmacy/patients/${encodeURIComponent(lookupMobile)}/prescriptions-6m`,
-        { role: "PHARMACIST" }
+      const res = await apiFetch<{ prescriptions: RxRecord[] }>(
+        `/pharmacy/prescriptions/by-mobile/${encodeURIComponent(lookupMobile)}`
       );
-      setRxRecords(data.prescriptions);
-      setFeedback(`Found ${data.prescriptions.length} prescription(s) in the last 6 months.`);
+      setRxRecords(res.prescriptions);
+      setFeedback(`Found ${res.prescriptions.length} prescription(s) in 6-month window`);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : "Lookup failed");
     }
@@ -320,22 +391,18 @@ export default function ArogyaSyncWorkspacePage() {
   async function handleDispenseItem(itemId: string) {
     clearAlerts();
     try {
-      const res = await apiFetch<{ dispensed_count: number; visit_status: string }>(
+      const res = await apiFetch<{ status: string; dispensed_count: number }>(
         "/pharmacy/dispense",
         {
           method: "POST",
-          role: "PHARMACIST",
           body: JSON.stringify({ prescription_item_id: itemId }),
         }
       );
-      setFeedback(`Dispensed item (count: ${res.dispensed_count}, status: ${res.visit_status})`);
-      const refreshed = await apiFetch<{ prescriptions: RxRecord[] }>(
-        `/pharmacy/patients/${encodeURIComponent(lookupMobile)}/prescriptions-6m`,
-        { role: "PHARMACIST" }
-      );
-      setRxRecords(refreshed.prescriptions);
+      setFeedback(`Dispensed item #${res.dispensed_count} (${res.status})`);
+      await handlePharmacyLookup({ preventDefault: () => {} } as React.FormEvent);
+      await loadQueue();
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : "Dispense blocked");
+      setErrorMsg(err instanceof Error ? err.message : "Dispense blocked or failed");
     }
   }
 
@@ -343,9 +410,8 @@ export default function ArogyaSyncWorkspacePage() {
     e.preventDefault();
     clearAlerts();
     try {
-      const res = await apiFetch<BasketCompareResponse>("/pharmacy/basket-compare", {
+      const res = await apiFetch<BasketCompareResponse>("/pharmacy/price-comparator/basket", {
         method: "POST",
-        role: "PHARMACIST",
         body: JSON.stringify({
           items: [
             {
@@ -357,10 +423,77 @@ export default function ArogyaSyncWorkspacePage() {
         }),
       });
       setBasketResult(res);
-      setFeedback(`Potential savings: INR ${res.total_potential_savings_inr}`);
+      setFeedback("Basket price comparison completed");
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : "Price comparison failed");
     }
+  }
+
+  if (authChecking) {
+    return (
+      <main className="min-h-screen bg-slate-50 text-slate-900 flex items-center justify-center p-6">
+        <div className="bg-white border border-slate-200 rounded-xl p-6 shadow-sm text-sm text-slate-600">
+          Verifying authorized staff session...
+        </div>
+      </main>
+    );
+  }
+
+  if (!session) {
+    return (
+      <main className="min-h-screen bg-slate-50 text-slate-900 flex items-center justify-center p-6">
+        <div className="w-full max-w-md bg-white border border-slate-200 rounded-xl p-6 shadow-sm space-y-5">
+          <div className="space-y-1">
+            <h1 className="text-xl font-bold tracking-tight">ArogyaSync OPD V2.0 Sign-In</h1>
+            <p className="text-xs text-slate-600">
+              Authorized staff credentials required. Unauthorized sign-in attempts are rejected.
+            </p>
+          </div>
+
+          {loginError && (
+            <div className="p-3 rounded-lg bg-red-50 border border-red-200 text-red-800 text-xs">
+              {loginError}
+            </div>
+          )}
+
+          <form onSubmit={handleLoginSubmit} className="space-y-4">
+            <div className="space-y-1">
+              <label className="block text-xs font-medium text-slate-700">Staff Username</label>
+              <input
+                type="text"
+                required
+                autoComplete="username"
+                className="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm"
+                placeholder="Enter authorized username"
+                value={loginUsername}
+                onChange={(e) => setLoginUsername(e.target.value)}
+              />
+            </div>
+
+            <div className="space-y-1">
+              <label className="block text-xs font-medium text-slate-700">Password</label>
+              <input
+                type="password"
+                required
+                autoComplete="current-password"
+                className="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm"
+                placeholder="Enter password"
+                value={loginPassword}
+                onChange={(e) => setLoginPassword(e.target.value)}
+              />
+            </div>
+
+            <button
+              type="submit"
+              disabled={signingIn}
+              className="w-full py-2.5 px-4 rounded-lg bg-blue-700 hover:bg-blue-800 disabled:opacity-60 text-white text-sm font-medium"
+            >
+              {signingIn ? "Signing In..." : "Sign In"}
+            </button>
+          </form>
+        </div>
+      </main>
+    );
   }
 
   const tabs: { id: WorkspaceTab; label: string }[] = [
@@ -379,71 +512,79 @@ export default function ArogyaSyncWorkspacePage() {
           <div>
             <h1 className="text-2xl font-bold tracking-tight">ArogyaSync OPD &amp; Rx Workspace</h1>
             <p className="text-sm text-slate-600">
-              Active Role Header: <span className="font-mono font-semibold">{TAB_TO_HEADER_ROLE[activeTab]}</span>
+              Signed in as <span className="font-mono font-semibold">{session.username}</span> • Role:{" "}
+              <span className="font-mono font-semibold">{session.role}</span>
             </p>
           </div>
-          <div className="flex items-center gap-2">
-            <label className="text-sm font-medium text-slate-700" htmlFor="clinic-input">
-              Clinic ID:
-            </label>
+          <div className="flex flex-wrap items-center gap-3">
+            <label className="text-xs font-medium text-slate-600">Clinic ID:</label>
             <input
-              id="clinic-input"
-              className="border border-slate-300 rounded-lg px-3 py-1.5 text-sm"
+              className="border border-slate-300 rounded-lg px-3 py-1.5 text-sm w-32"
               value={clinicId}
               onChange={(e) => setClinicId(e.target.value)}
             />
             <Link
               href="/price-comparator"
-              className="px-3 py-1.5 text-sm rounded-lg border border-slate-300 bg-white text-slate-800 hover:bg-slate-100"
+              className="px-3 py-1.5 rounded-lg border border-slate-300 text-sm font-medium hover:bg-slate-100"
             >
               Price Comparator
             </Link>
             <Link
               href="/patient-portal"
-              className="px-3 py-1.5 text-sm rounded-lg border border-slate-300 bg-white text-slate-800 hover:bg-slate-100"
+              className="px-3 py-1.5 rounded-lg border border-slate-300 text-sm font-medium hover:bg-slate-100"
             >
               Patient Portal
             </Link>
             <button
               type="button"
               onClick={loadQueue}
-              className="px-3 py-1.5 text-sm rounded-lg bg-slate-900 text-white hover:bg-slate-800"
+              className="px-3 py-1.5 rounded-lg bg-slate-800 text-white text-sm font-medium hover:bg-slate-900"
             >
               Refresh Queue
+            </button>
+            <button
+              type="button"
+              onClick={handleSignOut}
+              className="px-3 py-1.5 rounded-lg border border-red-300 text-red-700 text-sm font-medium hover:bg-red-50"
+            >
+              Sign Out
             </button>
           </div>
         </header>
 
-        <nav className="flex flex-wrap gap-2">
-          {tabs.map((t) => (
-            <button
-              key={t.id}
-              type="button"
-              onClick={() => {
-                clearAlerts();
-                setActiveTab(t.id);
-              }}
-              className={`px-4 py-2 rounded-lg text-sm font-medium border transition ${
-                activeTab === t.id
-                  ? "bg-blue-700 text-white border-blue-700"
-                  : "bg-white text-slate-700 border-slate-300 hover:bg-slate-100"
-              }`}
-            >
-              {t.label}
-            </button>
-          ))}
-        </nav>
-
         {feedback && (
-          <div className="p-3 rounded-lg bg-emerald-50 border border-emerald-300 text-emerald-900 text-sm">
+          <div className="p-3 rounded-lg bg-emerald-50 border border-emerald-200 text-emerald-900 text-sm">
             {feedback}
           </div>
         )}
         {errorMsg && (
-          <div className="p-3 rounded-lg bg-red-50 border border-red-300 text-red-900 text-sm">
+          <div className="p-3 rounded-lg bg-red-50 border border-red-200 text-red-900 text-sm">
             {errorMsg}
           </div>
         )}
+
+        <nav className="flex flex-wrap gap-2">
+          {tabs.map((t) => {
+            const allowed = isTabAllowedForRole(session.role, t.id);
+            return (
+              <button
+                key={t.id}
+                type="button"
+                disabled={!allowed}
+                onClick={() => setActiveTab(t.id)}
+                className={`px-4 py-2 rounded-lg text-sm font-medium transition ${
+                  activeTab === t.id
+                    ? "bg-blue-700 text-white"
+                    : allowed
+                    ? "bg-white text-slate-700 border border-slate-200 hover:bg-slate-100"
+                    : "bg-slate-100 text-slate-400 border border-slate-200 cursor-not-allowed"
+                }`}
+              >
+                {t.label}
+              </button>
+            );
+          })}
+        </nav>
 
         <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
           <section className="lg:col-span-2 bg-white p-6 rounded-xl border border-slate-200 shadow-sm space-y-4">
@@ -456,7 +597,7 @@ export default function ArogyaSyncWorkspacePage() {
                   <input className="border p-2 rounded-lg text-sm" placeholder="Mobile Number" value={mobileNumber} onChange={(e) => setMobileNumber(e.target.value)} />
                   <input className="border p-2 rounded-lg text-sm" placeholder="Gender" value={gender} onChange={(e) => setGender(e.target.value)} />
                   <input className="border p-2 rounded-lg text-sm" placeholder="Receipt Number" value={receiptNumber} onChange={(e) => setReceiptNumber(e.target.value)} />
-                  <input className="border p-2 rounded-lg text-sm" placeholder="Fee (INR)" value={feeInr} onChange={(e) => setFeeInr(e.target.value)} />
+                  <input className="border p-2 rounded-lg text-sm" placeholder="Consultation Fee (INR)" value={feeInr} onChange={(e) => setFeeInr(e.target.value)} />
                 </div>
                 <button type="submit" className="px-4 py-2 rounded-lg bg-blue-700 text-white text-sm font-medium">
                   Create Visit Receipt

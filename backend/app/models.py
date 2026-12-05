@@ -139,3 +139,16 @@ class PrescriptionItem(Base):
     verbatim_transcript_quote: Mapped[str | None] = mapped_column(Text, nullable=True)
 
     prescription: Mapped["Prescription"] = relationship(back_populates="items")
+
+
+class StaffAccount(Base):
+    __tablename__ = "staff_accounts"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    username: Mapped[str] = mapped_column(String(80), unique=True, index=True)
+    full_name: Mapped[str] = mapped_column(String(120))
+    role: Mapped[StaffRole] = mapped_column(SQLEnum(StaffRole), index=True)
+    clinic_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True)
+    password_hash: Mapped[str] = mapped_column(String(256))
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)

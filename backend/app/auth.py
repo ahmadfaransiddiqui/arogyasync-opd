@@ -1,34 +1,67 @@
+import hashlib
+import hmac
+import os
 import uuid
 from datetime import datetime, timedelta, timezone
 import jwt
 from fastapi import Depends, Header, HTTPException, status
 from pydantic import BaseModel
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
 from app.config import settings
-from app.models import StaffRole
+from app.db import get_db
+from app.models import StaffAccount, StaffRole
 
 
 class StaffActor(BaseModel):
     staff_id: uuid.UUID
+    username: str
     role: StaffRole
+    clinic_id: str | None = None
 
 
-def create_access_token(staff_id: uuid.UUID, role: StaffRole, expires_minutes: int = 480) -> str:
+def hash_password(password: str, iterations: int = 260_000) -> str:
+    salt = os.urandom(16).hex()
+    dk = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt.encode("utf-8"), iterations)
+    return f"pbkdf2_sha256${iterations}${salt}${dk.hex()}"
+
+
+def verify_password(password: str, stored_hash: str) -> bool:
+    try:
+        scheme, iter_str, salt, expected_hex = stored_hash.split("$", 3)
+        if scheme != "pbkdf2_sha256":
+            return False
+        iterations = int(iter_str)
+        actual_dk = hashlib.pbkdf2_hmac(
+            "sha256", password.encode("utf-8"), salt.encode("utf-8"), iterations
+        )
+        return hmac.compare_digest(actual_dk.hex(), expected_hex)
+    except Exception:
+        return False
+
+
+def create_access_token(
+    staff_id: uuid.UUID,
+    username: str,
+    role: StaffRole,
+    clinic_id: str | None = None,
+    expires_minutes: int = 480,
+) -> str:
     now = datetime.now(timezone.utc)
     payload = {
         "sub": str(staff_id),
+        "username": username,
         "role": role.value,
+        "clinic_id": clinic_id,
         "iat": int(now.timestamp()),
         "exp": int((now + timedelta(minutes=expires_minutes)).timestamp()),
     }
-    return jwt.encode(payload, settings.identity_hash_salt, algorithm="HS256")
+    return jwt.encode(payload, settings.jwt_secret_key, algorithm="HS256")
 
 
-def decode_access_token(token: str) -> StaffActor:
+def decode_access_token(token: str) -> dict:
     try:
-        data = jwt.decode(token, settings.identity_hash_salt, algorithms=["HS256"])
-        staff_id = uuid.UUID(str(data["sub"]))
-        role = StaffRole(str(data["role"]))
-        return StaffActor(staff_id=staff_id, role=role)
+        return jwt.decode(token, settings.jwt_secret_key, algorithms=["HS256"])
     except Exception as exc:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -37,26 +70,45 @@ def decode_access_token(token: str) -> StaffActor:
         ) from exc
 
 
-def get_actor(
+async def get_actor(
     authorization: str | None = Header(default=None),
-    x_staff_role: StaffRole | None = Header(default=None),
-    x_staff_id: str = Header(default="00000000-0000-0000-0000-000000000001"),
+    db: AsyncSession = Depends(get_db),
 ) -> StaffActor:
-    if authorization and authorization.lower().startswith("bearer "):
-        token = authorization.split(" ", 1)[1].strip()
-        return decode_access_token(token)
+    if not authorization or not authorization.lower().startswith("bearer "):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Missing Bearer authentication token",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
 
-    if x_staff_role is not None:
-        try:
-            parsed_id = uuid.UUID(x_staff_id)
-        except ValueError:
-            parsed_id = uuid.UUID("00000000-0000-0000-0000-000000000001")
-        return StaffActor(staff_id=parsed_id, role=x_staff_role)
+    token = authorization.split(" ", 1)[1].strip()
+    data = decode_access_token(token)
 
-    raise HTTPException(
-        status_code=status.HTTP_401_UNAUTHORIZED,
-        detail="Missing Bearer token or X-Staff-Role header",
-        headers={"WWW-Authenticate": "Bearer"},
+    try:
+        staff_id = uuid.UUID(str(data["sub"]))
+    except Exception as exc:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid token subject",
+            headers={"WWW-Authenticate": "Bearer"},
+        ) from exc
+
+    account = (
+        await db.execute(select(StaffAccount).where(StaffAccount.id == staff_id))
+    ).scalar_one_or_none()
+
+    if account is None or not account.is_active:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Staff account does not exist or is inactive",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+    return StaffActor(
+        staff_id=account.id,
+        username=account.username,
+        role=account.role,
+        clinic_id=account.clinic_id,
     )
 
 

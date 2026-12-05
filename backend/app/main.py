@@ -10,10 +10,10 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
-from app.auth import StaffActor, create_access_token, require_roles
+from app.auth import StaffActor, create_access_token, hash_password, require_roles, verify_password
 from app.db import engine, get_db
 from app.models import (
-    Base, StaffRole, VisitStatus, DrugScheduleClass,
+    Base, StaffAccount, StaffRole, VisitStatus, DrugScheduleClass,
     Patient, PatientConsent, OPDVisit, Prescription, PrescriptionItem
 )
 from app.state_machine import (
@@ -105,17 +105,99 @@ async def health():
     return {"status": "ok", "service": "arogyasync-opd-core"}
 
 
-class TokenIssueRequest(BaseModel):
+class StaffLoginRequest(BaseModel):
+    username: str = Field(min_length=1, max_length=80)
+    password: str = Field(min_length=1, max_length=256)
+    expires_minutes: int = Field(default=480, ge=5, le=1440)
+
+
+class StaffCreateRequest(BaseModel):
+    username: str = Field(min_length=3, max_length=80)
+    full_name: str = Field(min_length=1, max_length=120)
+    password: str = Field(min_length=8, max_length=256)
     role: StaffRole
-    staff_id: uuid.UUID | None = None
-    expires_minutes: int = 480
+    clinic_id: str | None = Field(default=None, max_length=36)
+
+
+async def _authenticate_staff(db: AsyncSession, username: str, password: str, expires_minutes: int) -> dict:
+    stmt = select(StaffAccount).where(StaffAccount.username == username.strip().lower())
+    account = (await db.execute(stmt)).scalar_one_or_none()
+    if account is None or not account.is_active or not verify_password(password, account.password_hash):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid username or password, or inactive account",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    token = create_access_token(
+        staff_id=account.id,
+        username=account.username,
+        role=account.role,
+        clinic_id=account.clinic_id,
+        expires_minutes=expires_minutes,
+    )
+    return {
+        "access_token": token,
+        "token_type": "bearer",
+        "role": account.role.value,
+        "staff_id": str(account.id),
+        "username": account.username,
+        "full_name": account.full_name,
+        "clinic_id": account.clinic_id,
+    }
+
+
+@app.post("/auth/login")
+async def login_staff(payload: StaffLoginRequest, db: AsyncSession = Depends(get_db)):
+    return await _authenticate_staff(db, payload.username, payload.password, payload.expires_minutes)
 
 
 @app.post("/auth/token")
-async def issue_staff_token(payload: TokenIssueRequest):
-    sid = payload.staff_id or uuid.UUID("00000000-0000-0000-0000-000000000001")
-    token = create_access_token(staff_id=sid, role=payload.role, expires_minutes=payload.expires_minutes)
-    return {"access_token": token, "token_type": "bearer", "role": payload.role.value, "staff_id": str(sid)}
+async def issue_staff_token(payload: StaffLoginRequest, db: AsyncSession = Depends(get_db)):
+    return await _authenticate_staff(db, payload.username, payload.password, payload.expires_minutes)
+
+
+@app.get("/auth/me")
+async def get_current_staff_profile(actor: StaffActor = Depends(require_roles(*StaffRole))):
+    return {
+        "staff_id": str(actor.staff_id),
+        "username": actor.username,
+        "role": actor.role.value,
+        "clinic_id": actor.clinic_id,
+    }
+
+
+@app.post("/auth/staff", status_code=status.HTTP_201_CREATED)
+async def create_staff_account(
+    payload: StaffCreateRequest,
+    db: AsyncSession = Depends(get_db),
+    actor: StaffActor = Depends(require_roles(StaffRole.ADMIN)),
+):
+    normalized_username = payload.username.strip().lower()
+    existing = (
+        await db.execute(select(StaffAccount).where(StaffAccount.username == normalized_username))
+    ).scalar_one_or_none()
+    if existing is not None:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Username already exists")
+
+    account = StaffAccount(
+        username=normalized_username,
+        full_name=payload.full_name.strip(),
+        password_hash=hash_password(payload.password),
+        role=payload.role,
+        clinic_id=payload.clinic_id,
+        is_active=True,
+    )
+    db.add(account)
+    await db.commit()
+    await db.refresh(account)
+    return {
+        "staff_id": str(account.id),
+        "username": account.username,
+        "full_name": account.full_name,
+        "role": account.role.value,
+        "clinic_id": account.clinic_id,
+        "is_active": account.is_active,
+    }
 
 
 @app.post("/reception/visits", status_code=status.HTTP_201_CREATED)
