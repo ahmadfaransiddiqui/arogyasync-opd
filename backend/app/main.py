@@ -166,6 +166,84 @@ async def get_current_staff_profile(actor: StaffActor = Depends(require_roles(*S
     }
 
 
+class StaffUpdateRequest(BaseModel):
+    username: str = Field(min_length=2, max_length=64)
+    is_active: bool | None = None
+    role: StaffRole | None = None
+    clinic_id: str | None = Field(default=None, min_length=1, max_length=64)
+    full_name: str | None = Field(default=None, min_length=2, max_length=120)
+
+
+async def _apply_staff_update(
+    db: AsyncSession,
+    actor: StaffActor,
+    username: str,
+    *,
+    is_active: bool | None = None,
+    role: StaffRole | None = None,
+    clinic_id: str | None = None,
+    full_name: str | None = None,
+) -> dict:
+    normalized_username = username.strip().lower()
+    account = (
+        await db.execute(select(StaffAccount).where(StaffAccount.username == normalized_username))
+    ).scalar_one_or_none()
+    if account is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Staff account not found")
+
+    if is_active is False and account.username == actor.username:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Cannot deactivate the currently signed-in admin account",
+        )
+
+    if is_active is not None:
+        account.is_active = is_active
+    if role is not None:
+        account.role = role
+    if clinic_id is not None and clinic_id.strip():
+        account.clinic_id = clinic_id.strip()
+    if full_name is not None and full_name.strip():
+        account.full_name = full_name.strip()
+
+    await db.commit()
+    await db.refresh(account)
+    return {
+        "staff_id": str(account.id),
+        "username": account.username,
+        "full_name": account.full_name,
+        "role": account.role.value,
+        "clinic_id": account.clinic_id,
+        "is_active": account.is_active,
+    }
+
+
+@app.patch("/auth/staff")
+async def update_staff_account(
+    payload: StaffUpdateRequest,
+    db: AsyncSession = Depends(get_db),
+    actor: StaffActor = Depends(require_roles(StaffRole.ADMIN)),
+):
+    return await _apply_staff_update(
+        db,
+        actor,
+        payload.username,
+        is_active=payload.is_active,
+        role=payload.role,
+        clinic_id=payload.clinic_id,
+        full_name=payload.full_name,
+    )
+
+
+@app.post("/auth/staff/{username}/deactivate")
+async def deactivate_staff_account(
+    username: str,
+    db: AsyncSession = Depends(get_db),
+    actor: StaffActor = Depends(require_roles(StaffRole.ADMIN)),
+):
+    return await _apply_staff_update(db, actor, username, is_active=False)
+
+
 @app.post("/auth/staff", status_code=status.HTTP_201_CREATED)
 async def create_staff_account(
     payload: StaffCreateRequest,
