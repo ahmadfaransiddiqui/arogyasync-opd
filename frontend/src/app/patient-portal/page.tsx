@@ -131,7 +131,10 @@ function normalizeBasketLine(line: BasketLine, fallbackRxItems: RxItemSummary[])
   };
 }
 
-export default function PatientPortalPage() {
+import AuthGate from "@/components/AuthGate";
+import type { AuthSession } from "@/lib/api";
+
+function PatientPortalPage() {
   const [mobile, setMobile] = useState("9876543210");
   const [records, setRecords] = useState<RxRecord[]>([]);
   const [selectedRxId, setSelectedRxId] = useState("");
@@ -374,5 +377,14 @@ export default function PatientPortalPage() {
         )}
       </div>
     </main>
+  );
+}
+
+
+export default function ProtectedPatientPortalRoute() {
+  return (
+    <AuthGate title="Patient Portal">
+      {(_session: AuthSession) => <normalizeBilingualPayload />}
+    </AuthGate>
   );
 }

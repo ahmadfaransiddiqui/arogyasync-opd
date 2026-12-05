@@ -36,7 +36,10 @@ interface BasketCompareResponse {
   items: BasketLineResult[];
 }
 
-export default function DedicatedPriceComparatorPage() {
+import AuthGate from "@/components/AuthGate";
+import type { AuthSession } from "@/lib/api";
+
+function DedicatedPriceComparatorPage() {
   const [rows, setRows] = useState<BasketRowInput[]>([
     { salt_composition: "Paracetamol", dosage_strength: "650 mg", quantity_units: 15 },
     { salt_composition: "Amoxicillin", dosage_strength: "500 mg", quantity_units: 10 },
@@ -218,5 +221,14 @@ export default function DedicatedPriceComparatorPage() {
         )}
       </div>
     </main>
+  );
+}
+
+
+export default function ProtectedPriceComparatorRoute() {
+  return (
+    <AuthGate title="Price Comparator">
+      {(_session: AuthSession) => <DedicatedPriceComparatorPage />}
+    </AuthGate>
   );
 }
