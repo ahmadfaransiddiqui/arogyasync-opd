@@ -17,7 +17,8 @@ type WorkspaceTab =
   | "WORKUP_DOC"
   | "MAIN_DOC"
   | "PHARMACIST"
-  | "PRICE_COMPARATOR";
+  | "PRICE_COMPARATOR"
+  | "STAFF_ADMIN";
 
 interface QueueItem {
   visit_id: string;
@@ -86,17 +87,27 @@ interface BasketCompareResponse {
   items: BasketLineResult[];
 }
 
+interface ManagedStaffSummary {
+  username: string;
+  full_name: string;
+  role: StaffRole;
+  clinic_id: string;
+  is_active: boolean;
+  updated_at: string;
+}
+
 const ROLE_TO_DEFAULT_TAB: Record<StaffRole, WorkspaceTab> = {
   RECEPTION: "RECEPTION",
   NURSE: "NURSE",
   WORKUP_DOC: "WORKUP_DOC",
   MAIN_DOC: "MAIN_DOC",
   PHARMACIST: "PHARMACIST",
-  ADMIN: "RECEPTION",
+  ADMIN: "STAFF_ADMIN",
 };
 
 function isTabAllowedForRole(role: StaffRole, tab: WorkspaceTab): boolean {
   if (role === "ADMIN") return true;
+  if (tab === "STAFF_ADMIN") return false;
   if (tab === "PRICE_COMPARATOR") {
     return role === "PHARMACIST" || role === "MAIN_DOC";
   }
@@ -118,7 +129,6 @@ export default function HomePage() {
   const [feedback, setFeedback] = useState<string>("");
   const [errorMsg, setErrorMsg] = useState<string>("");
 
-  // Reception form state
   const [uhid, setUhid] = useState("UHID-2001");
   const [fullName, setFullName] = useState("Rohan Sharma");
   const [mobileNumber, setMobileNumber] = useState("9876543210");
@@ -126,17 +136,14 @@ export default function HomePage() {
   const [receiptNumber, setReceiptNumber] = useState("RCPT-100001");
   const [feeInr, setFeeInr] = useState("500");
 
-  // Nursing vitals state
   const [bpSys, setBpSys] = useState("120");
   const [bpDia, setBpDia] = useState("80");
   const [pulse, setPulse] = useState("78");
   const [spo2, setSpo2] = useState("99");
 
-  // Work-up intake state
   const [complaint, setComplaint] = useState("Fever and throat pain for 2 days");
   const [allergies, setAllergies] = useState("None");
 
-  // Doctor prescription state
   const [icd10, setIcd10] = useState("J02.9");
   const [diagnosisText, setDiagnosisText] = useState("Acute pharyngitis");
   const [saltName, setSaltName] = useState("Paracetamol");
@@ -149,15 +156,22 @@ export default function HomePage() {
   const [createdRxId, setCreatedRxId] = useState<string>("");
   const [bilingualPreview, setBilingualPreview] = useState<string>("");
 
-  // Pharmacist 6-month lookup state
   const [lookupMobile, setLookupMobile] = useState("9876543210");
   const [rxRecords, setRxRecords] = useState<RxRecord[]>([]);
 
-  // Price comparator state
   const [compSalt, setCompSalt] = useState("Paracetamol");
   const [compStrength, setCompStrength] = useState("650 mg");
   const [compQty, setCompQty] = useState("15");
   const [basketResult, setBasketResult] = useState<BasketCompareResponse | null>(null);
+
+  const [staffUsername, setStaffUsername] = useState("");
+  const [staffFullName, setStaffFullName] = useState("");
+  const [staffRole, setStaffRole] = useState<StaffRole>("RECEPTION");
+  const [staffClinicId, setStaffClinicId] = useState("CLINIC-01");
+  const [staffPassword, setStaffPassword] = useState("");
+  const [deactivateUsername, setDeactivateUsername] = useState("");
+  const [managedStaff, setManagedStaff] = useState<ManagedStaffSummary[]>([]);
+  const [submittingStaff, setSubmittingStaff] = useState(false);
 
   useEffect(() => {
     let active = true;
@@ -168,7 +182,10 @@ export default function HomePage() {
         setSession(verified);
         if (verified) {
           setActiveTab(ROLE_TO_DEFAULT_TAB[verified.role]);
-          if (verified.clinic_id) setClinicId(verified.clinic_id);
+          if (verified.clinic_id) {
+            setClinicId(verified.clinic_id);
+            setStaffClinicId(verified.clinic_id);
+          }
         }
       } finally {
         if (active) setAuthChecking(false);
@@ -212,6 +229,7 @@ export default function HomePage() {
       setActiveTab(ROLE_TO_DEFAULT_TAB[authenticated.role]);
       if (authenticated.clinic_id) {
         setClinicId(authenticated.clinic_id);
+        setStaffClinicId(authenticated.clinic_id);
       }
       setLoginPassword("");
     } catch (err) {
@@ -233,6 +251,107 @@ export default function HomePage() {
   function clearAlerts() {
     setFeedback("");
     setErrorMsg("");
+  }
+
+  async function handleCreateStaff(e: React.FormEvent) {
+    e.preventDefault();
+    clearAlerts();
+    if (!session || session.role !== "ADMIN") {
+      return setErrorMsg("Only an authenticated ADMIN account can create staff accounts.");
+    }
+    const cleanUsername = staffUsername.trim();
+    const cleanFullName = staffFullName.trim();
+    const cleanClinicId = staffClinicId.trim() || clinicId;
+    if (!cleanUsername || !cleanFullName || !staffPassword) {
+      return setErrorMsg("Username, full name, and password are required.");
+    }
+
+    setSubmittingStaff(true);
+    try {
+      const res = await apiFetch<{
+        username?: string;
+        full_name?: string;
+        role?: StaffRole;
+        clinic_id?: string;
+        is_active?: boolean;
+      }>("/auth/staff", {
+        method: "POST",
+        body: JSON.stringify({
+          username: cleanUsername,
+          full_name: cleanFullName,
+          role: staffRole,
+          clinic_id: cleanClinicId,
+          password: staffPassword,
+          is_active: true,
+        }),
+      });
+
+      const record: ManagedStaffSummary = {
+        username: res.username || cleanUsername,
+        full_name: res.full_name || cleanFullName,
+        role: res.role || staffRole,
+        clinic_id: res.clinic_id || cleanClinicId,
+        is_active: res.is_active !== false,
+        updated_at: new Date().toLocaleTimeString(),
+      };
+      setManagedStaff((prev) => [
+        record,
+        ...prev.filter((item) => item.username !== record.username),
+      ]);
+      setDeactivateUsername(record.username);
+      setStaffUsername("");
+      setStaffFullName("");
+      setStaffPassword("");
+      setFeedback(
+        `Created active ${record.role} account "${record.username}" for ${record.clinic_id}.`
+      );
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : "Failed to create staff account");
+    } finally {
+      setSubmittingStaff(false);
+    }
+  }
+
+  async function handleDeactivateStaff(e: React.FormEvent) {
+    e.preventDefault();
+    clearAlerts();
+    if (!session || session.role !== "ADMIN") {
+      return setErrorMsg("Only an authenticated ADMIN account can deactivate staff accounts.");
+    }
+    const targetUsername = deactivateUsername.trim();
+    if (!targetUsername) {
+      return setErrorMsg("Enter a staff username to deactivate.");
+    }
+    if (targetUsername === session.username) {
+      return setErrorMsg("Cannot deactivate the currently signed-in admin account.");
+    }
+
+    setSubmittingStaff(true);
+    try {
+      try {
+        await apiFetch("/auth/staff", {
+          method: "PATCH",
+          body: JSON.stringify({ username: targetUsername, is_active: false }),
+        });
+      } catch {
+        await apiFetch(`/auth/staff/${encodeURIComponent(targetUsername)}/deactivate`, {
+          method: "POST",
+        });
+      }
+
+      setManagedStaff((prev) =>
+        prev.map((item) =>
+          item.username === targetUsername
+            ? { ...item, is_active: false, updated_at: new Date().toLocaleTimeString() }
+            : item
+        )
+      );
+      setFeedback(`Deactivated staff account "${targetUsername}".`);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : "Failed to deactivate staff account");
+    } finally {
+      setSubmittingStaff(false);
+    }
   }
 
   async function handleReceptionSubmit(e: React.FormEvent) {
@@ -497,6 +616,7 @@ export default function HomePage() {
   }
 
   const tabs: { id: WorkspaceTab; label: string }[] = [
+    { id: "STAFF_ADMIN", label: "Admin Staff" },
     { id: "RECEPTION", label: "Reception" },
     { id: "NURSE", label: "Nursing" },
     { id: "WORKUP_DOC", label: "Work-Up" },
@@ -588,6 +708,126 @@ export default function HomePage() {
 
         <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
           <section className="lg:col-span-2 bg-white p-6 rounded-xl border border-slate-200 shadow-sm space-y-4">
+            {activeTab === "STAFF_ADMIN" && (
+              <div className="space-y-6">
+                {session.role !== "ADMIN" ? (
+                  <div className="p-4 rounded-lg bg-amber-50 border border-amber-200 text-amber-900 text-sm">
+                    Admin privileges are required to manage staff accounts.
+                  </div>
+                ) : (
+                  <>
+                    <form onSubmit={handleCreateStaff} className="space-y-4">
+                      <h2 className="text-lg font-semibold">Admin Staff Provisioning — Create Account</h2>
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                        <input
+                          required
+                          className="border p-2 rounded-lg text-sm"
+                          placeholder="Staff Username (e.g. nurse_02)"
+                          value={staffUsername}
+                          onChange={(e) => setStaffUsername(e.target.value)}
+                        />
+                        <input
+                          required
+                          className="border p-2 rounded-lg text-sm"
+                          placeholder="Staff Full Name"
+                          value={staffFullName}
+                          onChange={(e) => setStaffFullName(e.target.value)}
+                        />
+                        <select
+                          className="border p-2 rounded-lg text-sm"
+                          value={staffRole}
+                          onChange={(e) => setStaffRole(e.target.value as StaffRole)}
+                        >
+                          <option value="RECEPTION">RECEPTION</option>
+                          <option value="NURSE">NURSE</option>
+                          <option value="WORKUP_DOC">WORKUP_DOC</option>
+                          <option value="MAIN_DOC">MAIN_DOC</option>
+                          <option value="PHARMACIST">PHARMACIST</option>
+                          <option value="ADMIN">ADMIN</option>
+                        </select>
+                        <input
+                          className="border p-2 rounded-lg text-sm"
+                          placeholder="Clinic ID (e.g. CLINIC-01)"
+                          value={staffClinicId}
+                          onChange={(e) => setStaffClinicId(e.target.value)}
+                        />
+                        <input
+                          type="password"
+                          required
+                          className="border p-2 rounded-lg text-sm sm:col-span-2"
+                          placeholder="Initial Staff Password"
+                          value={staffPassword}
+                          onChange={(e) => setStaffPassword(e.target.value)}
+                        />
+                      </div>
+                      <button
+                        type="submit"
+                        disabled={submittingStaff}
+                        className="px-4 py-2 rounded-lg bg-blue-700 hover:bg-blue-800 disabled:opacity-60 text-white text-sm font-medium"
+                      >
+                        {submittingStaff ? "Saving..." : "Create Staff Account"}
+                      </button>
+                    </form>
+
+                    <hr className="border-slate-200" />
+
+                    <form onSubmit={handleDeactivateStaff} className="space-y-3">
+                      <h3 className="text-base font-semibold">Deactivate Staff Account</h3>
+                      <div className="flex flex-wrap gap-2">
+                        <input
+                          required
+                          className="flex-1 min-w-[200px] border p-2 rounded-lg text-sm"
+                          placeholder="Username to deactivate"
+                          value={deactivateUsername}
+                          onChange={(e) => setDeactivateUsername(e.target.value)}
+                        />
+                        <button
+                          type="submit"
+                          disabled={submittingStaff}
+                          className="px-4 py-2 rounded-lg bg-red-700 hover:bg-red-800 disabled:opacity-60 text-white text-sm font-medium"
+                        >
+                          Deactivate Account
+                        </button>
+                      </div>
+                    </form>
+
+                    {managedStaff.length > 0 && (
+                      <div className="space-y-2 pt-2">
+                        <h3 className="text-sm font-semibold text-slate-700">
+                          Recent Session Account Actions
+                        </h3>
+                        <ul className="space-y-2">
+                          {managedStaff.map((acct) => (
+                            <li
+                              key={acct.username}
+                              className="flex items-center justify-between border border-slate-200 rounded-lg px-3 py-2 text-xs bg-slate-50"
+                            >
+                              <div>
+                                <span className="font-mono font-semibold">{acct.username}</span> ({acct.full_name}) •{" "}
+                                <span className="font-mono">{acct.role}</span> • {acct.clinic_id}
+                              </div>
+                              <div className="flex items-center gap-2">
+                                <span
+                                  className={`px-2 py-0.5 rounded font-mono ${
+                                    acct.is_active
+                                      ? "bg-emerald-100 text-emerald-800"
+                                      : "bg-red-100 text-red-800"
+                                  }`}
+                                >
+                                  {acct.is_active ? "ACTIVE" : "INACTIVE"}
+                                </span>
+                                <span className="text-slate-400">{acct.updated_at}</span>
+                              </div>
+                            </li>
+                          ))}
+                        </ul>
+                      </div>
+                    )}
+                  </>
+                )}
+              </div>
+            )}
+
             {activeTab === "RECEPTION" && (
               <form onSubmit={handleReceptionSubmit} className="space-y-4">
                 <h2 className="text-lg font-semibold">Reception — Register Visit &amp; Issue Receipt</h2>
