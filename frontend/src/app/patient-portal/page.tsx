@@ -381,10 +381,10 @@ function PatientPortalPage() {
 }
 
 
-export default function ProtectedPatientPortalRoute() {
+export default function ProtectedPatientPortalPage() {
   return (
     <AuthGate title="Patient Portal">
-      {(_session: AuthSession) => <normalizeBilingualPayload />}
+      {(_session: AuthSession) => <PatientPortalPage />}
     </AuthGate>
   );
 }

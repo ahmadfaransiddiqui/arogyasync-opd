@@ -225,7 +225,7 @@ function DedicatedPriceComparatorPage() {
 }
 
 
-export default function ProtectedPriceComparatorRoute() {
+export default function ProtectedPriceComparatorPage() {
   return (
     <AuthGate title="Price Comparator">
       {(_session: AuthSession) => <DedicatedPriceComparatorPage />}
