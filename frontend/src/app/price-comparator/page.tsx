@@ -1,0 +1,222 @@
+"use client";
+
+import React, { useState } from "react";
+import Link from "next/link";
+import { apiFetch } from "@/lib/api";
+
+interface BasketRowInput {
+  salt_composition: string;
+  dosage_strength: string;
+  quantity_units: number;
+}
+
+interface BasketOption {
+  generic_option_id: string;
+  source_tier: string;
+  unit_price_inr: number;
+  pack_size: number;
+  estimated_cost_inr: number;
+}
+
+interface BasketLineResult {
+  salt_composition: string;
+  dosage_strength: string;
+  quantity_units: number;
+  matches_found: number;
+  cheapest_option: BasketOption | null;
+  potential_line_savings_inr: number;
+  all_options: BasketOption[];
+}
+
+interface BasketCompareResponse {
+  currency: string;
+  lowest_basket_total_inr: number;
+  highest_basket_total_inr: number;
+  total_potential_savings_inr: number;
+  items: BasketLineResult[];
+}
+
+export default function DedicatedPriceComparatorPage() {
+  const [rows, setRows] = useState<BasketRowInput[]>([
+    { salt_composition: "Paracetamol", dosage_strength: "650 mg", quantity_units: 15 },
+    { salt_composition: "Amoxicillin", dosage_strength: "500 mg", quantity_units: 10 },
+  ]);
+  const [result, setResult] = useState<BasketCompareResponse | null>(null);
+  const [errorMsg, setErrorMsg] = useState<string>("");
+  const [loading, setLoading] = useState<boolean>(false);
+
+  function updateRow(index: number, patch: Partial<BasketRowInput>) {
+    setRows((prev) => prev.map((r, i) => (i === index ? { ...r, ...patch } : r)));
+  }
+
+  function addRow() {
+    setRows((prev) => [...prev, { salt_composition: "Metformin", dosage_strength: "500 mg", quantity_units: 20 }]);
+  }
+
+  function removeRow(index: number) {
+    setRows((prev) => (prev.length > 1 ? prev.filter((_, i) => i !== index) : prev));
+  }
+
+  async function handleCompare(e: React.FormEvent) {
+    e.preventDefault();
+    setErrorMsg("");
+    setLoading(true);
+    try {
+      const cleaned = rows
+        .map((r) => ({
+          salt_composition: r.salt_composition.trim(),
+          dosage_strength: r.dosage_strength.trim(),
+          quantity_units: Math.max(1, Number(r.quantity_units) || 1),
+        }))
+        .filter((r) => r.salt_composition && r.dosage_strength);
+
+      const data = await apiFetch<BasketCompareResponse>("/pharmacy/basket-compare", {
+        method: "POST",
+        role: "PHARMACIST",
+        body: JSON.stringify({ items: cleaned }),
+      });
+      setResult(data);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : "Failed to compare basket");
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  return (
+    <main className="min-h-screen bg-slate-50 text-slate-900 p-6">
+      <div className="max-w-5xl mx-auto space-y-6">
+        <header className="flex flex-wrap items-center justify-between gap-4 bg-white p-5 rounded-xl border border-slate-200 shadow-sm">
+          <div>
+            <h1 className="text-2xl font-bold tracking-tight">Salt-Level Medicine Basket Price Comparator</h1>
+            <p className="text-sm text-slate-600">
+              Compare equivalent generic salt &amp; strength options across unit quantities
+            </p>
+          </div>
+          <Link
+            href="/"
+            className="px-4 py-2 rounded-lg border border-slate-300 bg-white text-sm font-medium text-slate-800 hover:bg-slate-100"
+          >
+            Back to OPD Workspace
+          </Link>
+        </header>
+
+        {errorMsg && (
+          <div className="p-3 rounded-lg bg-red-50 border border-red-300 text-red-900 text-sm">
+            {errorMsg}
+          </div>
+        )}
+
+        <form onSubmit={handleCompare} className="bg-white p-6 rounded-xl border border-slate-200 shadow-sm space-y-4">
+          <div className="space-y-3">
+            {rows.map((row, idx) => (
+              <div key={idx} className="grid grid-cols-1 sm:grid-cols-12 gap-3 items-center">
+                <input
+                  className="sm:col-span-5 border border-slate-300 rounded-lg px-3 py-2 text-sm"
+                  placeholder="Salt composition (e.g., Paracetamol)"
+                  value={row.salt_composition}
+                  onChange={(e) => updateRow(idx, { salt_composition: e.target.value })}
+                />
+                <input
+                  className="sm:col-span-3 border border-slate-300 rounded-lg px-3 py-2 text-sm"
+                  placeholder="Strength (e.g., 650 mg)"
+                  value={row.dosage_strength}
+                  onChange={(e) => updateRow(idx, { dosage_strength: e.target.value })}
+                />
+                <input
+                  type="number"
+                  min={1}
+                  className="sm:col-span-2 border border-slate-300 rounded-lg px-3 py-2 text-sm"
+                  value={row.quantity_units}
+                  onChange={(e) => updateRow(idx, { quantity_units: Number(e.target.value) || 1 })}
+                />
+                <button
+                  type="button"
+                  onClick={() => removeRow(idx)}
+                  className="sm:col-span-2 px-3 py-2 rounded-lg border border-slate-300 text-sm text-slate-700 hover:bg-slate-100"
+                >
+                  Remove
+                </button>
+              </div>
+            ))}
+          </div>
+
+          <div className="flex flex-wrap gap-3 pt-2">
+            <button
+              type="button"
+              onClick={addRow}
+              className="px-4 py-2 rounded-lg border border-slate-300 bg-white text-sm font-medium hover:bg-slate-100"
+            >
+              + Add Medicine Row
+            </button>
+            <button
+              type="submit"
+              disabled={loading}
+              className="px-5 py-2 rounded-lg bg-blue-700 text-white text-sm font-medium hover:bg-blue-800 disabled:opacity-50"
+            >
+              {loading ? "Comparing..." : "Compare Basket"}
+            </button>
+          </div>
+        </form>
+
+        {result && (
+          <section className="bg-white p-6 rounded-xl border border-slate-200 shadow-sm space-y-4">
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+              <div className="p-4 rounded-lg bg-slate-50 border border-slate-200">
+                <div className="text-xs text-slate-500">Lowest Basket Total</div>
+                <div className="text-xl font-bold mt-1">
+                  {result.currency} {result.lowest_basket_total_inr}
+                </div>
+              </div>
+              <div className="p-4 rounded-lg bg-slate-50 border border-slate-200">
+                <div className="text-xs text-slate-500">Highest Basket Total</div>
+                <div className="text-xl font-bold mt-1">
+                  {result.currency} {result.highest_basket_total_inr}
+                </div>
+              </div>
+              <div className="p-4 rounded-lg bg-emerald-50 border border-emerald-200">
+                <div className="text-xs text-emerald-800">Potential Basket Savings</div>
+                <div className="text-xl font-bold text-emerald-700 mt-1">
+                  {result.currency} {result.total_potential_savings_inr}
+                </div>
+              </div>
+            </div>
+
+            <div className="space-y-3">
+              {result.items.map((line, idx) => (
+                <div key={idx} className="border border-slate-200 rounded-lg p-4 space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="font-semibold text-sm">
+                      {line.salt_composition} • {line.dosage_strength} × {line.quantity_units} units
+                    </div>
+                    <div className="text-xs font-medium text-emerald-700">
+                      Line Savings: {result.currency} {line.potential_line_savings_inr}
+                    </div>
+                  </div>
+
+                  {line.matches_found === 0 ? (
+                    <p className="text-xs text-slate-500">No synthetic catalog match for this exact salt and strength.</p>
+                  ) : (
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                      {line.all_options.map((opt) => (
+                        <div key={opt.generic_option_id} className="border border-slate-200 rounded-lg p-3 bg-slate-50 text-xs">
+                          <div className="font-semibold text-slate-900">{opt.source_tier}</div>
+                          <div className="text-slate-600 mt-0.5">
+                            {result.currency} {opt.unit_price_inr}/unit • Pack {opt.pack_size}
+                          </div>
+                          <div className="font-mono font-semibold text-slate-900 mt-2">
+                            Total: {result.currency} {opt.estimated_cost_inr}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              ))}
+            </div>
+          </section>
+        )}
+      </div>
+    </main>
+  );
+}
