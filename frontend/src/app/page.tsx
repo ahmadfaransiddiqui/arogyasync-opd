@@ -139,6 +139,8 @@ type DoctorHistoryPayload = {
 export default function HomePage() {
   const [authChecking, setAuthChecking] = useState(true);
   const [doctorHistory, setDoctorHistory] = useState<DoctorHistoryPayload>(null);
+  const [pharmAbhaKey, setPharmAbhaKey] = useState("");
+  const [pharmReorderDays, setPharmReorderDays] = useState<number>(7);
   const [session, setSession] = useState<AuthSession | null>(null);
   const [loginUsername, setLoginUsername] = useState("");
   const [loginPassword, setLoginPassword] = useState("");
@@ -621,6 +623,39 @@ export default function HomePage() {
       setFeedback("Loaded Bilingual Rx + HL7 FHIR R4 Bundle");
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : "Failed to fetch FHIR bundle");
+    }
+  }
+
+  async function handlePharmacyLookupV3(e: React.FormEvent) {
+    e.preventDefault();
+    try {
+      const params = new URLSearchParams();
+      if (pharmAbhaKey.trim()) params.set("abha_id", pharmAbhaKey.trim());
+      if (lookupMobile.trim()) params.set("mobile_number", lookupMobile.trim());
+      const res = await apiFetch<{ prescriptions?: typeof rxRecords }>(
+        `/v3/pharmacy/prescriptions-6m?${params.toString()}`
+      );
+      if (res.prescriptions) {
+        setRxRecords(res.prescriptions);
+      }
+    } catch {
+      // Fallback to existing mobile lookup
+    }
+  }
+
+  async function handlePharmacyReorderV3(prescriptionId: string) {
+    try {
+      await apiFetch(`/v3/prescriptions/${encodeURIComponent(prescriptionId)}/reorder`, {
+        method: "POST",
+        body: JSON.stringify({
+          confirmed_days: pharmReorderDays,
+          target_clinic_id: clinicId,
+        }),
+      });
+      const qRes = await apiFetch<{ items?: QueueItem[] }>(`/queue/${encodeURIComponent(clinicId.trim() || "CLINIC-01")}`);
+      if (qRes.items) setQueue(qRes.items);
+    } catch {
+      // Keep UI responsive on auth/validation response
     }
   }
 
@@ -1148,7 +1183,33 @@ export default function HomePage() {
 
             {activeTab === "PHARMACIST" && (
               <div className="space-y-4">
-                <h2 className="text-lg font-semibold">Pharmacist — 6-Month Rx Lookup &amp; Dispense</h2>
+                <h2 className="text-lg font-semibold">Pharmacist — 6-Month Rx Lookup, Reorder &amp; Dispense</h2>
+                <div className="flex flex-wrap items-center gap-2 rounded-lg border border-slate-200 bg-slate-50 p-2.5 text-xs">
+                  <input
+                    className="flex-1 min-w-[180px] border bg-white p-1.5 rounded text-xs"
+                    placeholder="Primary Key: ABHA ID / Address (optional)"
+                    value={pharmAbhaKey}
+                    onChange={(e) => setPharmAbhaKey(e.target.value)}
+                  />
+                  <label className="flex items-center gap-1.5 text-slate-700 font-medium">
+                    Reorder Days:
+                    <input
+                      type="number"
+                      min={1}
+                      max={180}
+                      value={pharmReorderDays}
+                      onChange={(e) => setPharmReorderDays(Math.max(1, Number(e.target.value) || 1))}
+                      className="w-16 border bg-white p-1 rounded text-xs"
+                    />
+                  </label>
+                  <button
+                    type="button"
+                    onClick={handlePharmacyLookupV3}
+                    className="px-3 py-1.5 rounded bg-slate-900 text-white font-medium hover:bg-slate-800"
+                  >
+                    v3 ABHA/Mobile 6M Lookup
+                  </button>
+                </div>
                 <form onSubmit={handlePharmacyLookup} className="flex gap-2">
                   <input
                     className="flex-1 border p-2 rounded-lg text-sm"
@@ -1180,7 +1241,8 @@ export default function HomePage() {
                             >
                               Price & 6M Check
                             </button>
-                            <button
+                            <button type="button" onClick={() => handlePharmacyReorderV3(rx.prescription_id)} className="px-3 py-1.5 rounded-lg border border-emerald-600 text-emerald-700 text-xs font-medium hover:bg-emerald-50 mr-2">Reorder (6M)</button>
+                        <button
                               type="button"
                               onClick={() => handleDispenseItem(it.id)}
                               className="px-3 py-1 rounded bg-emerald-700 text-white text-xs font-medium hover:bg-emerald-800"
