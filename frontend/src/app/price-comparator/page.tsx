@@ -1,7 +1,6 @@
 "use client";
 
 import React, { useState } from "react";
-  const [confirmedDays, setConfirmedDays] = useState<number>(7);
 import Link from "next/link";
 import { apiFetch } from "@/lib/api";
 
@@ -41,6 +40,7 @@ import AuthGate from "@/components/AuthGate";
 import type { AuthSession } from "@/lib/api";
 
 function DedicatedPriceComparatorPage() {
+  const [confirmedDays, setConfirmedDays] = useState<number>(7);
   const [rows, setRows] = useState<BasketRowInput[]>([
     { salt_composition: "Paracetamol", dosage_strength: "650 mg", quantity_units: 15 },
     { salt_composition: "Amoxicillin", dosage_strength: "500 mg", quantity_units: 10 },
