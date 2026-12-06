@@ -2,7 +2,7 @@ from app.price_comparator import BasketCompareRequest, compare_basket_prices
 import hashlib
 import uuid
 from contextlib import asynccontextmanager
-from datetime import datetime, timezone, timedelta
+from datetime import datetime, timedelta, timezone, timedelta
 from fastapi import FastAPI, Depends, HTTPException, status
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
@@ -867,3 +867,368 @@ async def compare_saved_prescription_basket(
     ]
     comparison = compare_basket_prices(BasketCompareRequest(items=query_items))
     return {"prescription_id": str(rx.id), **comparison}
+
+
+from pydantic import BaseModel as _BaseModel
+
+
+class RxReorderRequest(_BaseModel):
+    confirmed_days: int | None = None
+    target_clinic_id: str | None = None
+    receipt_number: str | None = None
+    fee_amount_inr: float = 0.0
+
+
+async def _resolve_patient_by_keys(
+    db: AsyncSession,
+    *,
+    abha_id: str | None = None,
+    kyc_ref: str | None = None,
+    mobile_number: str | None = None,
+    uhid: str | None = None,
+) -> tuple[Patient | None, str | None]:
+    # 1. Primary lookup: ABHA / Aadhaar hash
+    if abha_id and abha_id.strip():
+        cleaned_abha = abha_id.strip()
+        patient = (
+            await db.execute(
+                select(Patient).where(
+                    (Patient.abha_number == cleaned_abha)
+                    | (Patient.abha_address == cleaned_abha)
+                )
+            )
+        ).scalar_one_or_none()
+        if patient:
+            return patient, "ABHA"
+
+    if kyc_ref and kyc_ref.strip():
+        token_hash = hash_identity_token(kyc_ref)
+        if token_hash:
+            patient = (
+                await db.execute(
+                    select(Patient).where(Patient.identity_token_hash == token_hash)
+                )
+            ).scalar_one_or_none()
+            if patient:
+                return patient, "IDENTITY_HASH"
+
+    # 2. Secondary lookup: mobile number / UHID
+    if mobile_number and mobile_number.strip():
+        patient = (
+            await db.execute(
+                select(Patient).where(Patient.mobile_number == mobile_number.strip())
+            )
+        ).scalar_one_or_none()
+        if patient:
+            return patient, "MOBILE_NUMBER"
+
+    if uhid and uhid.strip():
+        patient = (
+            await db.execute(select(Patient).where(Patient.uhid == uhid.strip()))
+        ).scalar_one_or_none()
+        if patient:
+            return patient, "UHID"
+
+    return None, None
+
+
+@app.get("/v3/patients/lookup")
+async def v3_lookup_patient(
+    abha_id: str | None = None,
+    kyc_ref: str | None = None,
+    mobile_number: str | None = None,
+    uhid: str | None = None,
+    db: AsyncSession = Depends(get_db),
+):
+    patient, matched_by = await _resolve_patient_by_keys(
+        db,
+        abha_id=abha_id,
+        kyc_ref=kyc_ref,
+        mobile_number=mobile_number,
+        uhid=uhid,
+    )
+    if patient is None:
+        raise HTTPException(status_code=404, detail="No patient matched provided ABHA/identity or mobile/UHID keys")
+
+    return {
+        "matched_by": matched_by,
+        "patient": {
+            "patient_id": str(patient.id),
+            "uhid": patient.uhid,
+            "full_name": patient.full_name,
+            "mobile_number": patient.mobile_number,
+            "gender": patient.gender,
+            "has_abha": bool(patient.abha_number or patient.abha_address),
+            "has_kyc_hash": bool(patient.identity_token_hash),
+        },
+    }
+
+
+@app.get("/v3/patients/{patient_id}/history")
+async def v3_patient_history(
+    patient_id: uuid.UUID,
+    db: AsyncSession = Depends(get_db),
+):
+    patient = (
+        await db.execute(select(Patient).where(Patient.id == patient_id))
+    ).scalar_one_or_none()
+    if patient is None:
+        raise HTTPException(status_code=404, detail="Patient not found")
+
+    visits = (
+        await db.execute(
+            select(OPDVisit)
+            .where(OPDVisit.patient_id == patient.id)
+            .order_by(OPDVisit.created_at.desc())
+        )
+    ).scalars().all()
+
+    visit_records: list[dict] = []
+    for v in visits:
+        rx = (
+            await db.execute(
+                select(Prescription).where(Prescription.visit_id == v.id)
+            )
+        ).scalar_one_or_none()
+        rx_payload = None
+        if rx is not None:
+            items = (
+                await db.execute(
+                    select(PrescriptionItem).where(PrescriptionItem.prescription_id == rx.id)
+                )
+            ).scalars().all()
+            _, within_6m = evaluate_six_month_validity(rx.signed_at)
+            rx_payload = {
+                "prescription_id": str(rx.id),
+                "diagnosis_icd10": rx.diagnosis_icd10,
+                "diagnosis_text": rx.diagnosis_text,
+                "signed_at": rx.signed_at.isoformat(),
+                "valid_until": rx.valid_until.isoformat(),
+                "is_within_6m": within_6m,
+                "items": [
+                    {
+                        "id": str(it.id),
+                        "brand_name": it.brand_name,
+                        "salt_composition": it.salt_composition,
+                        "dosage_strength": it.dosage_strength,
+                        "frequency_en": it.frequency_en,
+                        "frequency_hi": it.frequency_hi,
+                        "duration_days": it.duration_days,
+                        "schedule_class": it.schedule_class,
+                    }
+                    for it in items
+                ],
+            }
+
+        visit_records.append({
+            "visit_id": str(v.id),
+            "clinic_id": v.clinic_id,
+            "visit_date": v.visit_date.isoformat(),
+            "receipt_number": v.receipt_number,
+            "fee_amount_inr": v.fee_amount_inr,
+            "token_number": v.token_number,
+            "status": v.status.value,
+            "vitals": {
+                "bp_systolic": v.bp_systolic,
+                "bp_diastolic": v.bp_diastolic,
+                "pulse_bpm": v.pulse_bpm,
+                "spo2_percent": v.spo2_percent,
+                "temp_fahrenheit": v.temp_fahrenheit,
+                "weight_kg": v.weight_kg,
+            },
+            "workup": {
+                "chief_complaint": v.chief_complaint,
+                "workup_notes": v.workup_notes,
+                "known_allergies": v.known_allergies,
+            },
+            "prescription": rx_payload,
+            "created_at": v.created_at.isoformat(),
+        })
+
+    current_visit = visit_records[0] if visit_records else None
+    past_visits = visit_records[1:] if len(visit_records) > 1 else []
+
+    return {
+        "patient": {
+            "patient_id": str(patient.id),
+            "uhid": patient.uhid,
+            "full_name": patient.full_name,
+            "mobile_number": patient.mobile_number,
+            "gender": patient.gender,
+            "has_abha": bool(patient.abha_number or patient.abha_address),
+            "has_kyc_hash": bool(patient.identity_token_hash),
+        },
+        "current_visit": current_visit,
+        "past_visits": past_visits,
+    }
+
+
+@app.get("/v3/pharmacy/prescriptions-6m")
+async def v3_pharmacy_prescriptions_6m(
+    abha_id: str | None = None,
+    kyc_ref: str | None = None,
+    mobile_number: str | None = None,
+    uhid: str | None = None,
+    db: AsyncSession = Depends(get_db),
+):
+    patient, matched_by = await _resolve_patient_by_keys(
+        db,
+        abha_id=abha_id,
+        kyc_ref=kyc_ref,
+        mobile_number=mobile_number,
+        uhid=uhid,
+    )
+    if patient is None:
+        raise HTTPException(status_code=404, detail="Patient not found for provided lookup keys")
+
+    cutoff = datetime.utcnow() - timedelta(days=180)
+    rxs = (
+        await db.execute(
+            select(Prescription)
+            .where(Prescription.patient_id == patient.id, Prescription.signed_at >= cutoff)
+            .order_by(Prescription.signed_at.desc())
+        )
+    ).scalars().all()
+
+    results = []
+    for rx in rxs:
+        items = (
+            await db.execute(
+                select(PrescriptionItem).where(PrescriptionItem.prescription_id == rx.id)
+            )
+        ).scalars().all()
+        valid_until, within_6m = evaluate_six_month_validity(rx.signed_at)
+        results.append({
+            "prescription_id": str(rx.id),
+            "visit_id": str(rx.visit_id),
+            "diagnosis_text": rx.diagnosis_text,
+            "diagnosis_icd10": rx.diagnosis_icd10,
+            "signed_at": rx.signed_at.isoformat(),
+            "valid_until": valid_until.isoformat(),
+            "is_within_6m": within_6m,
+            "items": [
+                {
+                    "id": str(it.id),
+                    "brand_name": it.brand_name,
+                    "salt_composition": it.salt_composition,
+                    "dosage_strength": it.dosage_strength,
+                    "frequency_en": it.frequency_en,
+                    "frequency_hi": it.frequency_hi,
+                    "duration_days": it.duration_days,
+                    "schedule_class": it.schedule_class,
+                }
+                for it in items
+            ],
+        })
+
+    return {
+        "matched_by": matched_by,
+        "patient_id": str(patient.id),
+        "patient_name": patient.full_name,
+        "latest_prescription_id": results[0]["prescription_id"] if results else None,
+        "prescriptions": results,
+    }
+
+
+@app.post("/v3/prescriptions/{prescription_id}/reorder")
+async def v3_reorder_prescription(
+    prescription_id: uuid.UUID,
+    payload: RxReorderRequest,
+    db: AsyncSession = Depends(get_db),
+    actor: StaffActor = Depends(require_roles(StaffRole.PHARMACIST, StaffRole.MAIN_DOC, StaffRole.RECEPTION)),
+):
+    rx = (
+        await db.execute(select(Prescription).where(Prescription.id == prescription_id))
+    ).scalar_one_or_none()
+    if rx is None:
+        raise HTTPException(status_code=404, detail="Prescription not found")
+
+    _, within_6m = evaluate_six_month_validity(rx.signed_at)
+    if not within_6m:
+        raise HTTPException(
+            status_code=400,
+            detail="Prescription is older than 6 months (180 days) and cannot be reordered without a fresh consultation",
+        )
+
+    source_visit = (
+        await db.execute(select(OPDVisit).where(OPDVisit.id == rx.visit_id))
+    ).scalar_one_or_none()
+    items = (
+        await db.execute(
+            select(PrescriptionItem).where(PrescriptionItem.prescription_id == rx.id)
+        )
+    ).scalars().all()
+
+    clinic_id = payload.target_clinic_id or (source_visit.clinic_id if source_visit else "CLINIC-01")
+    rcpt_no = payload.receipt_number or f"REORDER-{uuid.uuid4().hex[:8].upper()}"
+
+    reorder_visit = OPDVisit(
+        clinic_id=clinic_id,
+        patient_id=rx.patient_id,
+        receipt_number=rcpt_no,
+        fee_amount_inr=payload.fee_amount_inr,
+        status=VisitStatus.RX_SIGNED,
+    )
+    db.add(reorder_visit)
+    await db.flush()
+
+    now_dt = datetime.utcnow()
+    new_rx = Prescription(
+        visit_id=reorder_visit.id,
+        patient_id=rx.patient_id,
+        doctor_id=rx.doctor_id,
+        diagnosis_icd10=rx.diagnosis_icd10,
+        diagnosis_text=f"[6M Reorder] {rx.diagnosis_text}",
+        fhir_bundle_json=rx.fhir_bundle_json,
+        is_locked=True,
+        signed_at=now_dt,
+        valid_until=now_dt + timedelta(days=180),
+    )
+    db.add(new_rx)
+    await db.flush()
+
+    for it in items:
+        db.add(
+            PrescriptionItem(
+                prescription_id=new_rx.id,
+                brand_name=it.brand_name,
+                salt_composition=it.salt_composition,
+                dosage_strength=it.dosage_strength,
+                frequency_en=it.frequency_en,
+                frequency_hi=it.frequency_hi,
+                duration_days=payload.confirmed_days or it.duration_days,
+                schedule_class=it.schedule_class,
+            )
+        )
+
+    price_summary = await compare_prescription_prices(
+        items=[
+            RxLineInput(
+                salt_composition=i.salt_composition,
+                brand_name=i.brand_name,
+                dosage_strength=i.dosage_strength,
+                frequency_en=i.frequency_en,
+                duration_days=i.duration_days,
+                schedule_class=i.schedule_class,
+                confirmed_days=payload.confirmed_days,
+            )
+            for i in items
+        ],
+        issued_at=now_dt,
+        confirmed_days_override=payload.confirmed_days,
+    )
+
+    await db.commit()
+    return {
+        "status": "REORDERED",
+        "source_prescription_id": str(rx.id),
+        "new_prescription_id": str(new_rx.id),
+        "visit_id": str(reorder_visit.id),
+        "receipt_number": rcpt_no,
+        "confirmed_days": payload.confirmed_days,
+        "price_comparison": {
+            **price_summary,
+            "valid_until": price_summary["valid_until"].isoformat(),
+            "quotes": [q.__dict__ for q in price_summary["quotes"]],
+        },
+    }

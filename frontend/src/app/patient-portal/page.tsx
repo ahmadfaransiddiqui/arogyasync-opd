@@ -142,6 +142,69 @@ function PatientPortalPage() {
   const [basketComp, setBasketComp] = useState<RxBasketComparison | null>(null);
   const [statusMsg, setStatusMsg] = useState("");
   const [errorMsg, setErrorMsg] = useState("");
+  const [confirmedDays, setConfirmedDays] = useState<number>(7);
+  const [clinicId, setClinicId] = useState<string>("CLINIC-01");
+  const [liveQueueItem, setLiveQueueItem] = useState<{
+    token_number?: number | null;
+    status?: string;
+    receipt_number?: string;
+    clinic_id?: string;
+  } | null>(null);
+
+  async function refreshLiveQueue(targetClinic: string, targetMobile: string) {
+    try {
+      const qData = await apiFetch<{
+        items?: Array<{
+          token_number?: number | null;
+          status?: string;
+          receipt_number?: string;
+          clinic_id?: string;
+          mobile_number?: string;
+        }>;
+      }>(`/queue/${encodeURIComponent(targetClinic.trim() || "CLINIC-01")}`);
+      const items = qData.items || [];
+      const match =
+        items.find((it) => it.mobile_number && it.mobile_number.trim() === targetMobile.trim()) ||
+        items[0] ||
+        null;
+      setLiveQueueItem(match);
+    } catch {
+      setLiveQueueItem(null);
+    }
+  }
+
+  function handlePrintPdf() {
+    window.print();
+  }
+
+  async function handleShareSummary() {
+    const selectedRx = records.find((r) => r.prescription_id === selectedRxId);
+    const lines = [
+      `ArogyaSync Patient Summary (${mobile.trim() || "Patient"})`,
+      liveQueueItem
+        ? `Queue: Token #${liveQueueItem.token_number ?? "Pending"} | Status: ${liveQueueItem.status ?? "N/A"} | Receipt: ${liveQueueItem.receipt_number ?? "N/A"}`
+        : `Clinic: ${clinicId}`,
+      selectedRx ? `Latest Rx: ${selectedRx.prescription_id} (Signed: ${selectedRx.signed_at})` : "",
+      `Confirmed Treatment Days: ${confirmedDays} days`,
+      basketComp && basketComp.items && basketComp.items.length > 0
+        ? `Compared Items: ${basketComp.items.length} medicines (Confirmed Days: ${confirmedDays})`
+        : "",
+    ].filter(Boolean);
+    const text = lines.join("\n");
+    try {
+      if (navigator.share) {
+        await navigator.share({ title: "ArogyaSync Rx & Queue Summary", text });
+        setStatusMsg("Shared patient summary.");
+        return;
+      }
+    } catch {
+      // Fall back to clipboard
+    }
+    if (navigator.clipboard) {
+      await navigator.clipboard.writeText(text);
+      setStatusMsg("Copied patient summary to clipboard for sharing.");
+    }
+  }
 
   async function handleLookup(e: React.FormEvent) {
     e.preventDefault();
@@ -152,6 +215,7 @@ function PatientPortalPage() {
         `/pharmacy/patients/${encodeURIComponent(mobile.trim())}/prescriptions-6m`
       );
       setRecords(data.prescriptions);
+      await refreshLiveQueue(clinicId, mobile);
       if (data.prescriptions.length > 0) {
         const firstId = data.prescriptions[0].prescription_id;
         setSelectedRxId(firstId);
@@ -371,6 +435,80 @@ function PatientPortalPage() {
           </section>
         )}
       </div>
+      <section className="mt-6 rounded-xl border border-slate-200 bg-white p-5 shadow-sm print:shadow-none">
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 pb-3">
+          <div>
+            <h2 className="text-base font-semibold text-slate-900">
+              v3.0 Live Queue, Confirmed Days &amp; PDF Summary
+            </h2>
+            <p className="text-xs text-slate-600">
+              Track your current OPD queue token, compare prescribed vs. confirmed days with online delivery arrival days, and print or share a PDF summary.
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2 print:hidden">
+            <button
+              type="button"
+              onClick={handlePrintPdf}
+              className="rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-medium text-white hover:bg-slate-800"
+            >
+              Download / Print PDF
+            </button>
+            <button
+              type="button"
+              onClick={handleShareSummary}
+              className="rounded-lg border border-slate-300 bg-slate-50 px-3 py-1.5 text-xs font-medium text-slate-800 hover:bg-slate-100"
+            >
+              Share Summary
+            </button>
+          </div>
+        </div>
+
+        <div className="mt-4 grid grid-cols-1 gap-4 md:grid-cols-3">
+          <div className="rounded-lg border border-slate-200 bg-slate-50 p-3">
+            <div className="text-xs font-medium uppercase text-slate-500">Live Queue Status</div>
+            <div className="mt-1 text-sm font-semibold text-slate-900">
+              {liveQueueItem
+                ? `Token #${liveQueueItem.token_number ?? "Pending"} — ${liveQueueItem.status ?? "IN_QUEUE"}`
+                : `Clinic ${clinicId} — Lookup mobile to sync token`}
+            </div>
+            <div className="mt-1 text-xs text-slate-600">
+              {liveQueueItem?.receipt_number
+                ? `Receipt: ${liveQueueItem.receipt_number}`
+                : "Shows current clinic queue & receipt stage"}
+            </div>
+          </div>
+
+          <div className="rounded-lg border border-slate-200 bg-slate-50 p-3">
+            <label className="block text-xs font-medium uppercase text-slate-500">
+              Patient Confirmed Days
+            </label>
+            <div className="mt-1 flex items-center gap-2">
+              <input
+                type="number"
+                min={1}
+                max={180}
+                value={confirmedDays}
+                onChange={(e) => setConfirmedDays(Math.max(1, Number(e.target.value) || 1))}
+                className="w-24 rounded border border-slate-300 bg-white px-2 py-1 text-sm"
+              />
+              <span className="text-xs text-slate-600">
+                days vs. doctor&apos;s prescribed days
+              </span>
+            </div>
+          </div>
+
+          <div className="rounded-lg border border-slate-200 bg-slate-50 p-3">
+            <div className="text-xs font-medium uppercase text-slate-500">Clinic ID</div>
+            <input
+              type="text"
+              value={clinicId}
+              onChange={(e) => setClinicId(e.target.value)}
+              className="mt-1 w-full rounded border border-slate-300 bg-white px-2 py-1 text-sm"
+              placeholder="CLINIC-01"
+            />
+          </div>
+        </div>
+      </section>
     </main>
   );
 }

@@ -115,8 +115,30 @@ function isTabAllowedForRole(role: StaffRole, tab: WorkspaceTab): boolean {
   return role === tab;
 }
 
+type DoctorHistoryPayload = {
+  patient?: { full_name?: string; uhid?: string; mobile_number?: string; has_abha?: boolean };
+  current_visit?: {
+    visit_id: string;
+    visit_date: string;
+    receipt_number: string;
+    token_number: number | null;
+    status: string;
+    chief_complaint?: string | null;
+    known_allergies?: string | null;
+  } | null;
+  past_visits?: Array<{
+    visit_id: string;
+    visit_date: string;
+    receipt_number: string;
+    status: string;
+    diagnosis_text?: string | null;
+    prescription?: { diagnosis_text: string; signed_at: string; items_count?: number } | null;
+  }>;
+} | null;
+
 export default function HomePage() {
   const [authChecking, setAuthChecking] = useState(true);
+  const [doctorHistory, setDoctorHistory] = useState<DoctorHistoryPayload>(null);
   const [session, setSession] = useState<AuthSession | null>(null);
   const [loginUsername, setLoginUsername] = useState("");
   const [loginPassword, setLoginPassword] = useState("");
@@ -472,6 +494,37 @@ export default function HomePage() {
       await loadQueue();
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : "Failed to save work-up");
+    }
+  }
+
+  async function loadPatientTreatmentHistory(visitId: string) {
+    try {
+      const item = queue.find((q) => q.visit_id === visitId) as
+        | { patient_id?: string; uhid?: string; mobile_number?: string }
+        | undefined;
+      if (item?.patient_id) {
+        const hist = await apiFetch<DoctorHistoryPayload>(
+          `/v3/patients/${encodeURIComponent(item.patient_id)}/history`
+        );
+        setDoctorHistory(hist);
+        return;
+      }
+      const params = new URLSearchParams();
+      if (item?.uhid) params.set("uhid", item.uhid);
+      else if (item?.mobile_number) params.set("mobile_number", item.mobile_number);
+      if (Array.from(params.keys()).length > 0) {
+        const lookup = await apiFetch<{ patient?: { patient_id?: string } }>(
+          `/v3/patients/lookup?${params.toString()}`
+        );
+        if (lookup.patient?.patient_id) {
+          const hist = await apiFetch<DoctorHistoryPayload>(
+            `/v3/patients/${encodeURIComponent(lookup.patient.patient_id)}/history`
+          );
+          setDoctorHistory(hist);
+        }
+      }
+    } catch {
+      // Keep existing history if lookup is unavailable
     }
   }
 
@@ -935,6 +988,7 @@ export default function HomePage() {
             {activeTab === "NURSE" && (
               <form onSubmit={handleNursingVitals} className="space-y-4">
                 <h2 className="text-lg font-semibold">Nursing Station — Record Vitals &amp; Issue Token</h2>
+                <p className="text-xs font-medium text-blue-800 bg-blue-50 border border-blue-200 rounded-md px-3 py-1.5">Handoff: Vitals + Queue Token -&gt; Work-Up File &amp; Receipt Handoff</p>
                 <p className="text-xs text-slate-500 font-mono">Selected Visit: {selectedVisitId || "None"}</p>
                 <div className="grid grid-cols-2 sm:grid-cols-4 gap-4">
                   <input className="border p-2 rounded-lg text-sm" placeholder="BP Systolic" value={bpSys} onChange={(e) => setBpSys(e.target.value)} />
@@ -951,6 +1005,7 @@ export default function HomePage() {
             {activeTab === "WORKUP_DOC" && (
               <form onSubmit={handleWorkupSubmit} className="space-y-4">
                 <h2 className="text-lg font-semibold">Work-Up Doctor — Intake &amp; Triage</h2>
+                <p className="text-xs font-medium text-amber-900 bg-amber-50 border border-amber-200 rounded-md px-3 py-1.5">Handoff: Triage Complete -&gt; File Returned to Nursing Station for Main Doctor Call</p>
                 <p className="text-xs text-slate-500 font-mono">Selected Visit: {selectedVisitId || "None"}</p>
                 <input className="w-full border p-2 rounded-lg text-sm" placeholder="Chief Complaint" value={complaint} onChange={(e) => setComplaint(e.target.value)} />
                 <input className="w-full border p-2 rounded-lg text-sm" placeholder="Known Allergies" value={allergies} onChange={(e) => setAllergies(e.target.value)} />
@@ -964,6 +1019,54 @@ export default function HomePage() {
               <div className="space-y-4">
                 <div className="flex items-center justify-between">
                   <h2 className="text-lg font-semibold">Main Doctor — Consultation &amp; Bilingual Rx</h2>
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs">
+                  <span className="font-medium text-slate-700">
+                    Handoff: Called by Nursing Token -&gt; Current &amp; Past Treatment History
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => selectedVisitId && loadPatientTreatmentHistory(selectedVisitId)}
+                    className="rounded border border-slate-300 bg-white px-2.5 py-1 font-medium text-slate-800 hover:bg-slate-100"
+                  >
+                    Load Current &amp; Past History
+                  </button>
+                </div>
+                {doctorHistory && (
+                  <div className="rounded-xl border border-slate-200 bg-white p-3.5 space-y-2.5 text-xs">
+                    <div className="font-semibold text-slate-900">
+                      Patient History — {doctorHistory.patient?.full_name || "Patient"} ({doctorHistory.patient?.uhid || "UHID"})
+                    </div>
+                    {doctorHistory.current_visit && (
+                      <div className="rounded-lg bg-blue-50/70 border border-blue-100 p-2.5">
+                        <div className="font-semibold text-blue-950">
+                          Current Visit ({doctorHistory.current_visit.visit_date}) • Token #{doctorHistory.current_visit.token_number ?? "N/A"} • {doctorHistory.current_visit.status}
+                        </div>
+                        <div className="text-slate-700 mt-0.5">
+                          Receipt: {doctorHistory.current_visit.receipt_number}
+                          {doctorHistory.current_visit.chief_complaint ? ` • Complaint: ${doctorHistory.current_visit.chief_complaint}` : ""}
+                          {doctorHistory.current_visit.known_allergies ? ` • Allergies: ${doctorHistory.current_visit.known_allergies}` : ""}
+                        </div>
+                      </div>
+                    )}
+                    <div>
+                      <div className="font-semibold text-slate-700 mb-1">
+                        Past Visits ({doctorHistory.past_visits?.length || 0})
+                      </div>
+                      {doctorHistory.past_visits && doctorHistory.past_visits.length > 0 ? (
+                        <ul className="space-y-1.5">
+                          {doctorHistory.past_visits.map((pv) => (
+                            <li key={pv.visit_id} className="rounded border border-slate-200 p-2 text-slate-700">
+                              <span className="font-medium text-slate-900">{pv.visit_date}</span> ({pv.receipt_number}) • {pv.status}
+                              {pv.prescription?.diagnosis_text ? ` • Rx: ${pv.prescription.diagnosis_text}` : ""}
+                            </li>
+                          ))}
+                        </ul>
+                      ) : (
+                        <div className="text-slate-500">No earlier visits recorded yet.</div>
+                      )}
+                    </div>
+                  </div>
+                )}
                   <button
                     type="button"
                     onClick={handleStartConsult}

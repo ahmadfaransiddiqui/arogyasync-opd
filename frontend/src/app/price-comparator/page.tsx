@@ -1,6 +1,7 @@
 "use client";
 
 import React, { useState } from "react";
+  const [confirmedDays, setConfirmedDays] = useState<number>(7);
 import Link from "next/link";
 import { apiFetch } from "@/lib/api";
 
@@ -33,7 +34,7 @@ interface BasketCompareResponse {
   lowest_basket_total_inr: number;
   highest_basket_total_inr: number;
   total_potential_savings_inr: number;
-  items: BasketLineResult[];
+          items: BasketLineResult[];
 }
 
 import AuthGate from "@/components/AuthGate";
@@ -219,6 +220,33 @@ function DedicatedPriceComparatorPage() {
           </section>
         )}
       </div>
+      <section className="mt-6 rounded-xl border border-slate-200 bg-white p-4 shadow-sm flex flex-wrap items-center justify-between gap-4 print:hidden">
+        <div className="flex flex-wrap items-center gap-3">
+          <label className="text-xs font-medium text-slate-700">
+            Patient Confirmed Days:
+            <input
+              type="number"
+              min={1}
+              max={180}
+              value={confirmedDays}
+              onChange={(e) => setConfirmedDays(Math.max(1, Number(e.target.value) || 1))}
+              className="ml-2 w-20 rounded border border-slate-300 px-2 py-1 text-sm text-slate-900"
+            />
+          </label>
+          <span className="text-xs text-slate-600">
+            Compares prescribed vs. confirmed days across Jan Aushadhi, Day-0 Local Pharmacy, and Online delivery arrival days.
+          </span>
+        </div>
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => window.print()}
+            className="rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-medium text-white hover:bg-slate-800"
+          >
+            Print / Save PDF
+          </button>
+        </div>
+      </section>
     </main>
   );
 }
