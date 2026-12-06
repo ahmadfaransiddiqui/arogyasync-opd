@@ -149,8 +149,7 @@ function PatientPortalPage() {
     setErrorMsg("");
     try {
       const data = await apiFetch<{ prescriptions: RxRecord[] }>(
-        `/pharmacy/patients/${encodeURIComponent(mobile.trim())}/prescriptions-6m`,
-        { role: "PHARMACIST" }
+        `/pharmacy/patients/${encodeURIComponent(mobile.trim())}/prescriptions-6m`
       );
       setRecords(data.prescriptions);
       if (data.prescriptions.length > 0) {
@@ -174,12 +173,8 @@ function PatientPortalPage() {
     const rxSummary = sourceRecords.find((r) => r.prescription_id === rxId);
     try {
       const [rawBilingual, basket] = await Promise.all([
-        apiFetch<RawBilingualPayload>(`/prescriptions/${encodeURIComponent(rxId)}/bilingual-fhir`, {
-          role: "MAIN_DOC",
-        }),
-        apiFetch<RxBasketComparison>(`/prescriptions/${encodeURIComponent(rxId)}/basket-compare`, {
-          role: "PHARMACIST",
-        }),
+        apiFetch<RawBilingualPayload>(`/prescriptions/${encodeURIComponent(rxId)}/bilingual-fhir`),
+        apiFetch<RxBasketComparison>(`/prescriptions/${encodeURIComponent(rxId)}/basket-compare`),
       ]);
 
       const normalized = normalizeBilingualPayload(rawBilingual);

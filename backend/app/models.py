@@ -152,3 +152,47 @@ class StaffAccount(Base):
     password_hash: Mapped[str] = mapped_column(String(256))
     is_active: Mapped[bool] = mapped_column(Boolean, default=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+
+
+class PrescriptionPriceCheck(Base):
+    __tablename__ = "prescription_price_checks"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    prescription_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("prescriptions.id"), nullable=True, index=True
+    )
+    source_type: Mapped[str] = mapped_column(String(24), default="SIGNED")  # SIGNED | UPLOADED
+    valid_until: Mapped[datetime] = mapped_column(DateTime)
+    is_within_6m: Mapped[bool] = mapped_column(Boolean, default=True)
+    best_platform: Mapped[str | None] = mapped_column(String(80), nullable=True)
+    best_total_inr: Mapped[float | None] = mapped_column(Float, nullable=True)
+    highest_total_inr: Mapped[float | None] = mapped_column(Float, nullable=True)
+    estimated_savings_inr: Mapped[float] = mapped_column(Float, default=0.0)
+    checked_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+
+    quotes: Mapped[list["PrescriptionPriceQuote"]] = relationship(
+        back_populates="price_check", cascade="all, delete-orphan"
+    )
+
+
+class PrescriptionPriceQuote(Base):
+    __tablename__ = "prescription_price_quotes"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    price_check_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("prescription_price_checks.id"), index=True
+    )
+    canonical_salt_key: Mapped[str] = mapped_column(String(200), index=True)
+    brand_name: Mapped[str] = mapped_column(String(140))
+    dosage_strength: Mapped[str] = mapped_column(String(60))
+    required_units: Mapped[int] = mapped_column(Integer, default=1)
+    platform_name: Mapped[str] = mapped_column(String(80))
+    platform_channel: Mapped[str] = mapped_column(String(24), default="ONLINE")  # ONLINE | GENERIC_STORE
+    unit_price_inr: Mapped[float] = mapped_column(Float)
+    delivery_fee_inr: Mapped[float] = mapped_column(Float, default=0.0)
+    total_line_inr: Mapped[float] = mapped_column(Float)
+    in_stock: Mapped[bool] = mapped_column(Boolean, default=True)
+    is_best_for_item: Mapped[bool] = mapped_column(Boolean, default=False)
+    fetched_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+
+    price_check: Mapped["PrescriptionPriceCheck"] = relationship(back_populates="quotes")

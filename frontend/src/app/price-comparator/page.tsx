@@ -75,7 +75,6 @@ function DedicatedPriceComparatorPage() {
 
       const data = await apiFetch<BasketCompareResponse>("/pharmacy/basket-compare", {
         method: "POST",
-        role: "PHARMACIST",
         body: JSON.stringify({ items: cleaned }),
       });
       setResult(data);

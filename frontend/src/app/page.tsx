@@ -22,6 +22,7 @@ type WorkspaceTab =
 
 interface QueueItem {
   visit_id: string;
+  prescription_id?: string | null;
   token_number: number | null;
   receipt_number: string;
   status: string;
@@ -154,6 +155,7 @@ export default function HomePage() {
   const [durationDays, setDurationDays] = useState("5");
   const [scheduleClass, setScheduleClass] = useState("OTC");
   const [createdRxId, setCreatedRxId] = useState<string>("");
+  const [priceComparison, setPriceComparison] = useState<any>(null);
   const [bilingualPreview, setBilingualPreview] = useState<string>("");
 
   const [lookupMobile, setLookupMobile] = useState("9876543210");
@@ -354,6 +356,20 @@ export default function HomePage() {
     }
   }
 
+  function handleGenerateNewUhid() {
+    const now = new Date();
+    const ymd = [
+      now.getFullYear(),
+      String(now.getMonth() + 1).padStart(2, "0"),
+      String(now.getDate()).padStart(2, "0"),
+    ].join("");
+    const suffix = String(Math.floor(1000 + Math.random() * 9000));
+    setUhid(`UHID-${ymd}-${suffix}`);
+    setFullName("");
+    setMobileNumber("");
+    setFeedback(`Generated fresh UHID-${ymd}-${suffix} for a new patient.`);
+  }
+
   async function handleReceptionSubmit(e: React.FormEvent) {
     e.preventDefault();
     clearAlerts();
@@ -377,6 +393,13 @@ export default function HomePage() {
       setSelectedVisitId(res.visit_id);
       setReceiptNumber(`RCPT-${Date.now().toString().slice(-6)}`);
       setFeedback(`Receipt ${res.receipt_number} created (${res.status})`);
+      setReceiptNumber((prev) => {
+        const match = prev.match(/^(.*?)(\d+)$/);
+        if (!match) return prev;
+        const [, prefix, digits] = match;
+        const nextNum = String(Number(digits) + 1).padStart(digits.length, "0");
+        return `${prefix}${nextNum}`;
+      });
       await loadQueue();
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : "Failed to create visit");
@@ -387,6 +410,15 @@ export default function HomePage() {
     e.preventDefault();
     clearAlerts();
     if (!selectedVisitId) return setErrorMsg("Select a visit from the queue first.");
+    const currentItem = queue.find((q) => q.visit_id === selectedVisitId);
+    if (currentItem && currentItem.status !== "RECEIPT_GENERATED") {
+      if (currentItem.prescription_id) {
+        await handleLoadPrescriptionPriceComparison(currentItem.prescription_id);
+      }
+      return setFeedback(
+        `Visit is already at ${currentItem.status} (vitals/token already recorded). Loaded existing prescription & 6M comparison if available.`
+      );
+    }
     try {
       const res = await apiFetch<{ token_number: number; status: string }>(
         `/nursing/visits/${selectedVisitId}/vitals-token`,
@@ -411,6 +443,19 @@ export default function HomePage() {
     e.preventDefault();
     clearAlerts();
     if (!selectedVisitId) return setErrorMsg("Select a visit from the queue first.");
+    const currentItem = queue.find((q) => q.visit_id === selectedVisitId);
+    if (
+      currentItem &&
+      currentItem.status !== "VITALS_RECORDED" &&
+      currentItem.status !== "WORKUP_IN_PROGRESS"
+    ) {
+      if (currentItem.prescription_id) {
+        await handleLoadPrescriptionPriceComparison(currentItem.prescription_id);
+      }
+      return setFeedback(
+        `Visit is already at ${currentItem.status} (work-up already completed or past triage).`
+      );
+    }
     try {
       const res = await apiFetch<{ status: string }>(
         `/workup/visits/${selectedVisitId}/intake`,
@@ -433,9 +478,18 @@ export default function HomePage() {
   async function handleStartConsult() {
     clearAlerts();
     if (!selectedVisitId) return setErrorMsg("Select a visit from the queue first.");
+    const currentItem = queue.find((q) => q.visit_id === selectedVisitId);
+    if (currentItem && currentItem.status !== "READY_FOR_DOCTOR") {
+      if (currentItem.prescription_id) {
+        await handleLoadPrescriptionPriceComparison(currentItem.prescription_id);
+      }
+      return setFeedback(
+        `Visit is already at ${currentItem.status} (no need to re-start consultation).`
+      );
+    }
     try {
       const res = await apiFetch<{ status: string }>(
-        `/doctor/visits/${selectedVisitId}/start-consult`,
+        `/doctor/visits/${selectedVisitId}/start-consultation`,
         { method: "POST" }
       );
       setFeedback(`Consultation started (${res.status})`);
@@ -449,9 +503,16 @@ export default function HomePage() {
     e.preventDefault();
     clearAlerts();
     if (!selectedVisitId) return setErrorMsg("Select a visit from the queue first.");
+    const currentItem = queue.find((q) => q.visit_id === selectedVisitId);
+    if (currentItem?.prescription_id) {
+      await handleLoadPrescriptionPriceComparison(currentItem.prescription_id);
+      return setFeedback(
+        `This visit already has a signed prescription (${currentItem.prescription_id}). Loaded its 6M validity & price comparison.`
+      );
+    }
     try {
       const res = await apiFetch<{ prescription_id: string; status: string }>(
-        `/doctor/visits/${selectedVisitId}/prescriptions`,
+        `/doctor/visits/${selectedVisitId}/sign-rx`,
         {
           method: "POST",
           body: JSON.stringify({
@@ -472,10 +533,27 @@ export default function HomePage() {
         }
       );
       setCreatedRxId(res.prescription_id);
+      if ((res as any).price_comparison) {
+        setPriceComparison((res as any).price_comparison);
+      }
       setFeedback(`Prescription signed (${res.status}) — ID: ${res.prescription_id}`);
       await loadQueue();
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : "Failed to sign prescription");
+    }
+  }
+
+
+  async function handleLoadPrescriptionPriceComparison(rxId: string) {
+    if (!rxId) return;
+    try {
+      const data = await apiFetch<Record<string, unknown>>(
+        `/prescriptions/${rxId}/price-comparison`
+      );
+      setCreatedRxId(rxId);
+      setPriceComparison(data);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : "Failed to load prescription price comparison");
     }
   }
 
@@ -832,7 +910,16 @@ export default function HomePage() {
               <form onSubmit={handleReceptionSubmit} className="space-y-4">
                 <h2 className="text-lg font-semibold">Reception — Register Visit &amp; Issue Receipt</h2>
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                  <input className="border p-2 rounded-lg text-sm" placeholder="UHID" value={uhid} onChange={(e) => setUhid(e.target.value)} />
+                  <div className="flex items-center gap-2">
+                    <input className="w-full border p-2 rounded-lg text-sm" placeholder="UHID" value={uhid} onChange={(e) => setUhid(e.target.value)} />
+                    <button
+                      type="button"
+                      onClick={handleGenerateNewUhid}
+                      className="shrink-0 px-3 py-2 rounded-lg border border-slate-300 bg-slate-100 hover:bg-slate-200 text-slate-800 text-xs font-medium"
+                    >
+                      New UHID
+                    </button>
+                  </div>
                   <input className="border p-2 rounded-lg text-sm" placeholder="Patient Full Name" value={fullName} onChange={(e) => setFullName(e.target.value)} />
                   <input className="border p-2 rounded-lg text-sm" placeholder="Mobile Number" value={mobileNumber} onChange={(e) => setMobileNumber(e.target.value)} />
                   <input className="border p-2 rounded-lg text-sm" placeholder="Gender" value={gender} onChange={(e) => setGender(e.target.value)} />
@@ -920,6 +1007,39 @@ export default function HomePage() {
                     {bilingualPreview}
                   </pre>
                 )}
+                {priceComparison && (
+                  <div className="p-4 rounded-lg border border-emerald-200 bg-emerald-50/60 space-y-2 text-sm">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-semibold text-slate-900">
+                        AI Medicine Price Comparison
+                      </span>
+                      <span className={`px-2 py-0.5 rounded text-xs font-medium ${
+                        priceComparison.is_within_6m
+                          ? "bg-emerald-700 text-white"
+                          : "bg-amber-600 text-white"
+                      }`}>
+                        {priceComparison.is_within_6m ? "Valid (<6M Reorder OK)" : "Expired (>6M)"}
+                      </span>
+                    </div>
+                    <p className="text-xs text-slate-600">
+                      Valid until: <span className="font-mono">{priceComparison.valid_until}</span>
+                    </p>
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 pt-1 text-xs">
+                      <div className="p-2 rounded bg-white border border-slate-200">
+                        <div className="text-slate-500">Best Platform</div>
+                        <div className="font-semibold text-slate-900">{priceComparison.best_platform || "N/A"}</div>
+                      </div>
+                      <div className="p-2 rounded bg-white border border-slate-200">
+                        <div className="text-slate-500">Best Basket Total</div>
+                        <div className="font-semibold text-emerald-800">₹{priceComparison.best_total_inr ?? "—"}</div>
+                      </div>
+                      <div className="p-2 rounded bg-white border border-slate-200">
+                        <div className="text-slate-500">Est. Savings</div>
+                        <div className="font-semibold text-blue-800">₹{priceComparison.estimated_savings_inr ?? 0}</div>
+                      </div>
+                    </div>
+                  </div>
+                )}
               </div>
             )}
 
@@ -949,18 +1069,60 @@ export default function HomePage() {
                             <span className="font-semibold">{it.brand_name}</span> ({it.salt_composition} {it.dosage_strength}) —{" "}
                             <span className="font-mono text-xs">{it.schedule_class}</span> | Dispensed: {it.dispensed_count}
                           </div>
-                          <button
-                            type="button"
-                            onClick={() => handleDispenseItem(it.id)}
-                            className="px-3 py-1 rounded bg-emerald-700 text-white text-xs font-medium hover:bg-emerald-800"
-                          >
-                            Dispense
-                          </button>
+                          <div className="flex items-center gap-2">
+                            <button
+                              type="button"
+                              onClick={() => handleLoadPrescriptionPriceComparison(rx.prescription_id)}
+                              className="px-3 py-1 rounded bg-indigo-700 text-white text-xs font-medium hover:bg-indigo-800"
+                            >
+                              Price & 6M Check
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleDispenseItem(it.id)}
+                              className="px-3 py-1 rounded bg-emerald-700 text-white text-xs font-medium hover:bg-emerald-800"
+                            >
+                              Dispense
+                            </button>
+                          </div>
                         </div>
                       ))}
                     </div>
                   ))}
                 </div>
+                {priceComparison && (
+                  <div className="p-4 rounded-lg border border-emerald-200 bg-emerald-50/60 space-y-2 text-sm">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-semibold text-slate-900">
+                        AI Medicine Price Comparison
+                      </span>
+                      <span className={`px-2 py-0.5 rounded text-xs font-medium ${
+                        priceComparison.is_within_6m
+                          ? "bg-emerald-700 text-white"
+                          : "bg-amber-600 text-white"
+                      }`}>
+                        {priceComparison.is_within_6m ? "Valid (<6M Reorder OK)" : "Expired (>6M)"}
+                      </span>
+                    </div>
+                    <p className="text-xs text-slate-600">
+                      Valid until: <span className="font-mono">{priceComparison.valid_until}</span>
+                    </p>
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 pt-1 text-xs">
+                      <div className="p-2 rounded bg-white border border-slate-200">
+                        <div className="text-slate-500">Best Platform</div>
+                        <div className="font-semibold text-slate-900">{priceComparison.best_platform || "N/A"}</div>
+                      </div>
+                      <div className="p-2 rounded bg-white border border-slate-200">
+                        <div className="text-slate-500">Best Basket Total</div>
+                        <div className="font-semibold text-emerald-800">₹{priceComparison.best_total_inr ?? "—"}</div>
+                      </div>
+                      <div className="p-2 rounded bg-white border border-slate-200">
+                        <div className="text-slate-500">Est. Savings</div>
+                        <div className="font-semibold text-blue-800">₹{priceComparison.estimated_savings_inr ?? 0}</div>
+                      </div>
+                    </div>
+                  </div>
+                )}
               </div>
             )}
 
@@ -1016,7 +1178,12 @@ export default function HomePage() {
                     <li key={item.visit_id}>
                       <button
                         type="button"
-                        onClick={() => setSelectedVisitId(item.visit_id)}
+                        onClick={() => {
+                          setSelectedVisitId(item.visit_id);
+                          if (item.prescription_id) {
+                            void handleLoadPrescriptionPriceComparison(item.prescription_id);
+                          }
+                        }}
                         className={`w-full text-left p-3 rounded-lg border transition ${
                           selected
                             ? "border-blue-600 bg-blue-50"

@@ -298,6 +298,14 @@ async def create_receipt_visit(
         )
         db.add(patient)
         await db.flush()
+    else:
+        cleaned_name = payload.full_name.strip()
+        if cleaned_name and patient.full_name != cleaned_name:
+            patient.full_name = cleaned_name
+        if payload.mobile_number.strip():
+            patient.mobile_number = payload.mobile_number.strip()
+        if payload.gender.strip():
+            patient.gender = payload.gender.strip()
 
     consent = PatientConsent(
         patient_id=patient.id,
@@ -373,6 +381,82 @@ async def start_consultation(
     return {"visit_id": str(visit.id), "status": visit.status.value}
 
 
+# --- DEV REAL-TIME RX PRICE COMPARISON PIPELINE ---
+from app.models import PrescriptionPriceCheck, PrescriptionPriceQuote
+from app.price_comparator import RxLineInput, compare_prescription_prices
+
+
+class UploadedRxItemInput(BaseModel):
+    salt_composition: str
+    brand_name: str
+    dosage_strength: str
+    frequency_en: str = "Once daily"
+    duration_days: int = 5
+    schedule_class: DrugScheduleClass = DrugScheduleClass.SCHEDULE_H
+
+
+class UploadedPrescriptionInput(BaseModel):
+    prescription_id: uuid.UUID | None = None
+    issued_at: datetime | None = None
+    raw_text_or_note: str | None = None
+    items: list[UploadedRxItemInput]
+
+
+async def _persist_price_comparison(
+    db: AsyncSession,
+    *,
+    prescription_id: uuid.UUID | None,
+    source_type: str,
+    issued_at: datetime,
+    items: list[RxLineInput],
+) -> dict:
+    result = await compare_prescription_prices(items=items, issued_at=issued_at)
+    check = PrescriptionPriceCheck(
+        prescription_id=prescription_id,
+        source_type=source_type,
+        valid_until=result["valid_until"],
+        is_within_6m=result["is_within_6m"],
+        best_platform=result["best_platform"],
+        best_total_inr=result["best_total_inr"],
+        highest_total_inr=result["highest_total_inr"],
+        estimated_savings_inr=result["estimated_savings_inr"],
+    )
+    db.add(check)
+    await db.flush()
+
+    for q in result["quotes"]:
+        db.add(
+            PrescriptionPriceQuote(
+                price_check_id=check.id,
+                canonical_salt_key=q.canonical_salt_key,
+                brand_name=q.brand_name,
+                dosage_strength=q.dosage_strength,
+                required_units=q.required_units,
+                platform_name=q.platform_name,
+                platform_channel=q.platform_channel,
+                unit_price_inr=q.unit_price_inr,
+                delivery_fee_inr=q.delivery_fee_inr,
+                total_line_inr=q.total_line_inr,
+                in_stock=q.in_stock,
+                is_best_for_item=q.is_best_for_item,
+            )
+        )
+    await db.commit()
+    await db.refresh(check)
+    return {
+        "price_check_id": str(check.id),
+        "source_type": check.source_type,
+        "valid_until": check.valid_until.isoformat(),
+        "is_within_6m": check.is_within_6m,
+        "best_platform": check.best_platform,
+        "best_total_inr": check.best_total_inr,
+        "highest_total_inr": check.highest_total_inr,
+        "estimated_savings_inr": check.estimated_savings_inr,
+        "platform_totals_inr": result["platform_totals_inr"],
+        "quotes_count": len(result["quotes"]),
+    }
+
+
 @app.post("/doctor/visits/{visit_id}/sign-rx", status_code=status.HTTP_201_CREATED)
 async def sign_prescription(
     visit_id: uuid.UUID,
@@ -403,7 +487,109 @@ async def sign_prescription(
     db.add(rx)
     await db.commit()
     await db.refresh(rx)
-    return {"prescription_id": str(rx.id), "valid_until": rx.valid_until.isoformat(), "status": visit.status.value}
+    price_summary = await _persist_price_comparison(
+        db,
+        prescription_id=rx.id,
+        source_type="SIGNED",
+        issued_at=rx.signed_at,
+        items=[
+            RxLineInput(
+                salt_composition=i.salt_composition,
+                brand_name=i.brand_name,
+                dosage_strength=i.dosage_strength,
+                frequency_en=i.frequency_en,
+                duration_days=i.duration_days,
+                schedule_class=i.schedule_class,
+            )
+            for i in rx.items
+        ],
+    )
+    return {
+        "prescription_id": str(rx.id),
+        "valid_until": rx.valid_until.isoformat(),
+        "status": visit.status.value,
+        "price_comparison": price_summary,
+    }
+
+
+@app.get("/prescriptions/{prescription_id}/price-comparison")
+async def get_prescription_price_comparison(
+    prescription_id: uuid.UUID,
+    db: AsyncSession = Depends(get_db),
+):
+    check = (
+        await db.execute(
+            select(PrescriptionPriceCheck)
+            .where(PrescriptionPriceCheck.prescription_id == prescription_id)
+            .order_by(PrescriptionPriceCheck.checked_at.desc())
+        )
+    ).scalars().first()
+    if check is None:
+        raise HTTPException(status_code=404, detail="Price comparison not found for prescription")
+
+    quotes = (
+        await db.execute(
+            select(PrescriptionPriceQuote)
+            .where(PrescriptionPriceQuote.price_check_id == check.id)
+            .order_by(PrescriptionPriceQuote.total_line_inr.asc())
+        )
+    ).scalars().all()
+
+    return {
+        "price_check_id": str(check.id),
+        "prescription_id": str(check.prescription_id) if check.prescription_id else None,
+        "source_type": check.source_type,
+        "valid_until": check.valid_until.isoformat(),
+        "is_within_6m": check.is_within_6m,
+        "best_platform": check.best_platform,
+        "best_total_inr": check.best_total_inr,
+        "highest_total_inr": check.highest_total_inr,
+        "estimated_savings_inr": check.estimated_savings_inr,
+        "checked_at": check.checked_at.isoformat(),
+        "quotes": [
+            {
+                "id": str(q.id),
+                "canonical_salt_key": q.canonical_salt_key,
+                "brand_name": q.brand_name,
+                "dosage_strength": q.dosage_strength,
+                "required_units": q.required_units,
+                "platform_name": q.platform_name,
+                "platform_channel": q.platform_channel,
+                "unit_price_inr": q.unit_price_inr,
+                "delivery_fee_inr": q.delivery_fee_inr,
+                "total_line_inr": q.total_line_inr,
+                "in_stock": q.in_stock,
+                "is_best_for_item": q.is_best_for_item,
+            }
+            for q in quotes
+        ],
+    }
+
+
+@app.post("/prescriptions/upload", status_code=status.HTTP_201_CREATED)
+async def upload_prescription_and_compare_prices(
+    payload: UploadedPrescriptionInput,
+    db: AsyncSession = Depends(get_db),
+):
+    issued = payload.issued_at or datetime.now(timezone.utc).replace(tzinfo=None)
+    summary = await _persist_price_comparison(
+        db,
+        prescription_id=payload.prescription_id,
+        source_type="UPLOADED",
+        issued_at=issued,
+        items=[
+            RxLineInput(
+                salt_composition=i.salt_composition,
+                brand_name=i.brand_name,
+                dosage_strength=i.dosage_strength,
+                frequency_en=i.frequency_en,
+                duration_days=i.duration_days,
+                schedule_class=i.schedule_class,
+            )
+            for i in payload.items
+        ],
+    )
+    return {"status": "PROCESSED", "price_comparison": summary}
 
 
 @app.get("/pharmacy/patients/{mobile_number}/prescriptions-6m")
@@ -493,12 +679,27 @@ async def get_daily_queue(
         .order_by(OPDVisit.token_number.asc().nulls_last(), OPDVisit.created_at.asc())
     )
     rows = (await db.execute(stmt)).all()
+    visit_ids = [v.id for v, _ in rows]
+    rx_by_visit: dict[uuid.UUID, uuid.UUID] = {}
+    if visit_ids:
+        rx_rows = (
+            await db.execute(
+                select(Prescription.visit_id, Prescription.id)
+                .where(Prescription.visit_id.in_(visit_ids))
+                .order_by(Prescription.signed_at.desc())
+            )
+        ).all()
+        for v_id, r_id in rx_rows:
+            if v_id not in rx_by_visit:
+                rx_by_visit[v_id] = r_id
+
     return {
         "clinic_id": clinic_id,
         "date": date.today().isoformat(),
         "queue": [
             {
                 "visit_id": str(v.id),
+                "prescription_id": str(rx_by_visit[v.id]) if v.id in rx_by_visit else None,
                 "token_number": v.token_number,
                 "receipt_number": v.receipt_number,
                 "status": v.status.value,
