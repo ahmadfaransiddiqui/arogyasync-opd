@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import Link from "next/link";
 import { apiFetch } from "@/lib/api";
 
@@ -136,13 +136,29 @@ import type { AuthSession } from "@/lib/api";
 
 function PatientPortalPage() {
   const [mobile, setMobile] = useState("9876543210");
+  const [abhaId, setAbhaId] = useState("");
+  const [kycRef, setKycRef] = useState("");
   const [records, setRecords] = useState<RxRecord[]>([]);
   const [selectedRxId, setSelectedRxId] = useState("");
   const [bilingualRx, setBilingualRx] = useState<NormalizedBilingualPayload | null>(null);
   const [basketComp, setBasketComp] = useState<RxBasketComparison | null>(null);
   const [statusMsg, setStatusMsg] = useState("");
+
+  useEffect(() => {
+    if (!statusMsg) return;
+    const timer = window.setTimeout(() => setStatusMsg(""), 4500);
+    return () => window.clearTimeout(timer);
+  }, [statusMsg]);
   const [errorMsg, setErrorMsg] = useState("");
+
+  useEffect(() => {
+    if (!errorMsg) return;
+    const timer = window.setTimeout(() => setErrorMsg(""), 4500);
+    return () => window.clearTimeout(timer);
+  }, [errorMsg]);
   const [confirmedDays, setConfirmedDays] = useState<number>(7);
+  const [localPharmacyDays, setLocalPharmacyDays] = useState<number>(2);
+  const [deliveryEtaDays, setDeliveryEtaDays] = useState<number>(3);
   const [clinicId, setClinicId] = useState<string>("CLINIC-01");
   const [liveQueueItem, setLiveQueueItem] = useState<{
     token_number?: number | null;
@@ -211,8 +227,15 @@ function PatientPortalPage() {
     setStatusMsg("");
     setErrorMsg("");
     try {
-      const data = await apiFetch<{ prescriptions: RxRecord[] }>(
-        `/pharmacy/patients/${encodeURIComponent(mobile.trim())}/prescriptions-6m`
+      const params = new URLSearchParams();
+      if (abhaId.trim()) params.set("abha_id", abhaId.trim());
+      if (kycRef.trim()) params.set("kyc_ref", kycRef.trim());
+      if (mobile.trim()) params.set("mobile_number", mobile.trim());
+      const qs = params.toString();
+      const data = await apiFetch<{ prescriptions: RxRecord[]; matched_by?: string }>(
+        qs
+          ? `/v3/pharmacy/prescriptions-6m?${qs}`
+          : `/pharmacy/patients/${encodeURIComponent(mobile.trim())}/prescriptions-6m`
       );
       setRecords(data.prescriptions);
       await refreshLiveQueue(clinicId, mobile);
@@ -301,8 +324,20 @@ function PatientPortalPage() {
           className="bg-white p-5 rounded-xl border border-slate-200 shadow-sm flex flex-wrap gap-3 items-center print:hidden"
         >
           <input
-            className="flex-1 min-w-[220px] border border-slate-300 rounded-lg px-3 py-2 text-sm"
-            placeholder="Registered Mobile Number (e.g., 9876543210)"
+            className="flex-1 min-w-[200px] border border-slate-300 rounded-lg px-3 py-2 text-sm"
+            placeholder="Primary: ABHA ID / Address (optional)"
+            value={abhaId}
+            onChange={(e) => setAbhaId(e.target.value)}
+          />
+          <input
+            className="flex-1 min-w-[200px] border border-slate-300 rounded-lg px-3 py-2 text-sm"
+            placeholder="Primary: Identity / KYC Ref (optional)"
+            value={kycRef}
+            onChange={(e) => setKycRef(e.target.value)}
+          />
+          <input
+            className="flex-1 min-w-[200px] border border-slate-300 rounded-lg px-3 py-2 text-sm"
+            placeholder="Fallback: Mobile Number (e.g., 9876543210)"
             value={mobile}
             onChange={(e) => setMobile(e.target.value)}
           />
@@ -409,14 +444,59 @@ function PatientPortalPage() {
                 Potential Savings: {basketComp.currency} {basketComp.total_potential_savings_inr}
               </div>
             </div>
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-sm bg-slate-50 p-3 rounded-lg border border-slate-200">
-              <div>
-                Lowest Total: <strong>{basketComp.currency} {basketComp.lowest_basket_total_inr}</strong>
-              </div>
-              <div>
-                Highest Total: <strong>{basketComp.currency} {basketComp.highest_basket_total_inr}</strong>
-              </div>
-            </div>
+            {(() => {
+              const remainingDays = Math.max(0, confirmedDays - localPharmacyDays);
+              const bridgeDays =
+                remainingDays > 0 && localPharmacyDays < deliveryEtaDays
+                  ? Math.min(remainingDays, deliveryEtaDays - localPharmacyDays)
+                  : 0;
+              const onlineDays = Math.max(0, remainingDays - bridgeDays);
+              const baseDays = Math.max(1, confirmedDays);
+              const scaleFactor = remainingDays / baseDays;
+
+              const allLocalEst = Number((basketComp.highest_basket_total_inr * scaleFactor).toFixed(2));
+              const allOnlineEst = Number((basketComp.lowest_basket_total_inr * scaleFactor).toFixed(2));
+              const bridgeEst = Number(
+                ((basketComp.highest_basket_total_inr / baseDays) * bridgeDays).toFixed(2)
+              );
+              const onlineSplitEst = Number(
+                ((basketComp.lowest_basket_total_inr / baseDays) * onlineDays).toFixed(2)
+              );
+              const smartSplitTotal = Number((bridgeEst + onlineSplitEst).toFixed(2));
+
+              return (
+                <div className="space-y-2.5 text-sm bg-slate-50 p-3.5 rounded-lg border border-slate-200">
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 text-xs">
+                    <div className="bg-white p-2.5 rounded border border-slate-200">
+                      <div className="text-slate-500">Confirmed − Local Days</div>
+                      <div className="font-semibold text-slate-900">
+                        {confirmedDays}d − {localPharmacyDays}d = {remainingDays}d needed
+                      </div>
+                    </div>
+                    <div className="bg-white p-2.5 rounded border border-slate-200">
+                      <div className="text-slate-500">Smart ETA Split ({bridgeDays}d local + {onlineDays}d online)</div>
+                      <div className="font-semibold text-emerald-800">
+                        {basketComp.currency} {smartSplitTotal.toFixed(2)}
+                      </div>
+                    </div>
+                    <div className="bg-white p-2.5 rounded border border-slate-200">
+                      <div className="text-slate-500">All Online ({remainingDays}d) vs All Local ({remainingDays}d)</div>
+                      <div className="font-semibold text-blue-900">
+                        {basketComp.currency} {allOnlineEst.toFixed(2)} vs {basketComp.currency} {allLocalEst.toFixed(2)}
+                      </div>
+                    </div>
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs text-slate-700">
+                    <div>
+                      Full Basket Lowest (Base): <strong>{basketComp.currency} {basketComp.lowest_basket_total_inr}</strong>
+                    </div>
+                    <div>
+                      Full Basket Highest (Base): <strong>{basketComp.currency} {basketComp.highest_basket_total_inr}</strong>
+                    </div>
+                  </div>
+                </div>
+              );
+            })()}
             <div className="space-y-2">
               {basketComp.items.map((line, idx) => (
                 <div key={idx} className="border border-slate-200 rounded-lg p-3 text-xs flex flex-wrap justify-between gap-2">
@@ -439,7 +519,7 @@ function PatientPortalPage() {
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 pb-3">
           <div>
             <h2 className="text-base font-semibold text-slate-900">
-              v3.0 Live Queue, Confirmed Days &amp; PDF Summary
+              Live Queue, Confirmed Days &amp; PDF Summary
             </h2>
             <p className="text-xs text-slate-600">
               Track your current OPD queue token, compare prescribed vs. confirmed days with online delivery arrival days, and print or share a PDF summary.
@@ -494,6 +574,30 @@ function PatientPortalPage() {
               <span className="text-xs text-slate-600">
                 days vs. doctor&apos;s prescribed days
               </span>
+            </div>
+            <div className="mt-2.5 grid grid-cols-2 gap-2 text-xs">
+              <label className="space-y-1">
+                <span className="block text-[11px] font-medium text-slate-600">Local Pharmacy Days</span>
+                <input
+                  type="number"
+                  min={0}
+                  max={180}
+                  value={localPharmacyDays}
+                  onChange={(e) => setLocalPharmacyDays(Math.max(0, Number(e.target.value) || 0))}
+                  className="w-full rounded border border-slate-300 bg-white px-2 py-1 text-xs"
+                />
+              </label>
+              <label className="space-y-1">
+                <span className="block text-[11px] font-medium text-slate-600">Online ETA (Days)</span>
+                <input
+                  type="number"
+                  min={0}
+                  max={30}
+                  value={deliveryEtaDays}
+                  onChange={(e) => setDeliveryEtaDays(Math.max(0, Number(e.target.value) || 0))}
+                  className="w-full rounded border border-slate-300 bg-white px-2 py-1 text-xs"
+                />
+              </label>
             </div>
           </div>
 

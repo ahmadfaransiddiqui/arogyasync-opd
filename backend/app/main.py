@@ -68,7 +68,9 @@ class VitalsInput(BaseModel):
     pulse_bpm: int | None = None
     spo2_percent: int | None = None
     temp_fahrenheit: float | None = None
+    height_cm: float | None = None
     weight_kg: float | None = None
+    bmi: float | None = None
 
 
 class WorkupInput(BaseModel):
@@ -285,8 +287,13 @@ async def create_receipt_visit(
     db: AsyncSession = Depends(get_db),
     actor: StaffActor = Depends(require_roles(StaffRole.RECEPTION)),
 ):
-    stmt = select(Patient).where(Patient.uhid == payload.uhid)
-    patient = (await db.execute(stmt)).scalar_one_or_none()
+    patient, _matched_by = await _resolve_patient_by_keys(
+        db,
+        abha_id=payload.abha_number or payload.abha_address,
+        kyc_ref=payload.optional_kyc_ref,
+        mobile_number=payload.mobile_number,
+        uhid=payload.uhid,
+    )
     if patient is None:
         patient = Patient(
             uhid=payload.uhid,
@@ -307,6 +314,13 @@ async def create_receipt_visit(
             patient.mobile_number = payload.mobile_number.strip()
         if payload.gender.strip():
             patient.gender = payload.gender.strip()
+        if payload.abha_number and not patient.abha_number:
+            patient.abha_number = payload.abha_number.strip()
+        if payload.abha_address and not patient.abha_address:
+            patient.abha_address = payload.abha_address.strip()
+        kyc_hash = hash_identity_token(payload.optional_kyc_ref)
+        if kyc_hash and not patient.identity_token_hash:
+            patient.identity_token_hash = kyc_hash
 
     consent = PatientConsent(
         patient_id=patient.id,

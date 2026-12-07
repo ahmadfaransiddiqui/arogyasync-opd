@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import Link from "next/link";
 import { apiFetch } from "@/lib/api";
 
@@ -47,6 +47,12 @@ function DedicatedPriceComparatorPage() {
   ]);
   const [result, setResult] = useState<BasketCompareResponse | null>(null);
   const [errorMsg, setErrorMsg] = useState<string>("");
+
+  useEffect(() => {
+    if (!errorMsg) return;
+    const timer = window.setTimeout(() => setErrorMsg(""), 4500);
+    return () => window.clearTimeout(timer);
+  }, [errorMsg]);
   const [loading, setLoading] = useState<boolean>(false);
 
   function updateRow(index: number, patch: Partial<BasketRowInput>) {

@@ -49,6 +49,11 @@ async def record_vitals_and_assign_token(
         if hasattr(visit, field):
             setattr(visit, field, value)
 
+    h = getattr(visit, "height_cm", None)
+    w = getattr(visit, "weight_kg", None)
+    if h is not None and w is not None and h > 0 and w > 0:
+        visit.bmi = round(w / ((h / 100.0) ** 2), 1)
+
     visit.status = VisitStatus.VITALS_RECORDED
     await db.flush()
     return visit

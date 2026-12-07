@@ -88,7 +88,9 @@ class OPDVisit(Base):
     pulse_bpm: Mapped[int | None] = mapped_column(Integer, nullable=True)
     spo2_percent: Mapped[int | None] = mapped_column(Integer, nullable=True)
     temp_fahrenheit: Mapped[float | None] = mapped_column(Float, nullable=True)
+    height_cm: Mapped[float | None] = mapped_column(Float, nullable=True)
     weight_kg: Mapped[float | None] = mapped_column(Float, nullable=True)
+    bmi: Mapped[float | None] = mapped_column(Float, nullable=True)
 
     chief_complaint: Mapped[str | None] = mapped_column(Text, nullable=True)
     workup_notes: Mapped[str | None] = mapped_column(Text, nullable=True)

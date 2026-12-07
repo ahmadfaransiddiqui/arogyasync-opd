@@ -74,7 +74,7 @@ export default function AuthGate({ title, children }: AuthGateProps) {
           <div className="space-y-1">
             <h1 className="text-xl font-bold tracking-tight">{title} — Sign-In Required</h1>
             <p className="text-xs text-slate-600">
-              Sign in with authorized ArogyaSync OPD V2.0 credentials to access this route.
+              Sign in with authorized ArogyaSync OPD credentials to access this route.
             </p>
           </div>
 

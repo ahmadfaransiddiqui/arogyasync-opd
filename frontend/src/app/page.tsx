@@ -152,7 +152,19 @@ export default function HomePage() {
   const [selectedVisitId, setSelectedVisitId] = useState<string>("");
   const [queue, setQueue] = useState<QueueItem[]>([]);
   const [feedback, setFeedback] = useState<string>("");
+
+  useEffect(() => {
+    if (!feedback) return;
+    const timer = window.setTimeout(() => setFeedback(""), 4500);
+    return () => window.clearTimeout(timer);
+  }, [feedback]);
   const [errorMsg, setErrorMsg] = useState<string>("");
+
+  useEffect(() => {
+    if (!errorMsg) return;
+    const timer = window.setTimeout(() => setErrorMsg(""), 4500);
+    return () => window.clearTimeout(timer);
+  }, [errorMsg]);
 
   const [uhid, setUhid] = useState("UHID-2001");
   const [fullName, setFullName] = useState("Rohan Sharma");
@@ -165,6 +177,8 @@ export default function HomePage() {
   const [bpDia, setBpDia] = useState("80");
   const [pulse, setPulse] = useState("78");
   const [spo2, setSpo2] = useState("99");
+  const [heightCm, setHeightCm] = useState("170");
+  const [weightKg, setWeightKg] = useState("70");
 
   const [complaint, setComplaint] = useState("Fever and throat pain for 2 days");
   const [allergies, setAllergies] = useState("None");
@@ -430,6 +444,13 @@ export default function HomePage() {
     }
   }
 
+  const parsedHeight = Number(heightCm);
+  const parsedWeight = Number(weightKg);
+  const computedBmi =
+    parsedHeight > 0 && parsedWeight > 0
+      ? (parsedWeight / ((parsedHeight / 100) ** 2)).toFixed(1)
+      : "";
+
   async function handleNursingVitals(e: React.FormEvent) {
     e.preventDefault();
     clearAlerts();
@@ -453,6 +474,9 @@ export default function HomePage() {
             bp_diastolic: Number(bpDia) || null,
             pulse_bpm: Number(pulse) || null,
             spo2_percent: Number(spo2) || null,
+            height_cm: parsedHeight > 0 ? parsedHeight : null,
+            weight_kg: parsedWeight > 0 ? parsedWeight : null,
+            bmi: computedBmi ? Number(computedBmi) : null,
           }),
         }
       );
@@ -529,6 +553,13 @@ export default function HomePage() {
       // Keep existing history if lookup is unavailable
     }
   }
+
+  useEffect(() => {
+    if (!selectedVisitId) return;
+    if (activeTab === "MAIN_DOC" || activeTab === "WORKUP_DOC") {
+      void loadPatientTreatmentHistory(selectedVisitId);
+    }
+  }, [selectedVisitId, activeTab]);
 
   async function handleStartConsult() {
     clearAlerts();
@@ -733,7 +764,7 @@ export default function HomePage() {
       <main className="min-h-screen bg-slate-50 text-slate-900 flex items-center justify-center p-6">
         <div className="w-full max-w-md bg-white border border-slate-200 rounded-xl p-6 shadow-sm space-y-5">
           <div className="space-y-1">
-            <h1 className="text-xl font-bold tracking-tight">ArogyaSync OPD V2.0 Sign-In</h1>
+            <h1 className="text-xl font-bold tracking-tight">ArogyaSync OPD Sign-In</h1>
             <p className="text-xs text-slate-600">
               Authorized staff credentials required. Unauthorized sign-in attempts are rejected.
             </p>
@@ -1030,10 +1061,36 @@ export default function HomePage() {
                 <p className="text-xs font-medium text-blue-800 bg-blue-50 border border-blue-200 rounded-md px-3 py-1.5">Handoff: Vitals + Queue Token -&gt; Work-Up File &amp; Receipt Handoff</p>
                 <p className="text-xs text-slate-500 font-mono">Selected Visit: {selectedVisitId || "None"}</p>
                 <div className="grid grid-cols-2 sm:grid-cols-4 gap-4">
-                  <input className="border p-2 rounded-lg text-sm" placeholder="BP Systolic" value={bpSys} onChange={(e) => setBpSys(e.target.value)} />
-                  <input className="border p-2 rounded-lg text-sm" placeholder="BP Diastolic" value={bpDia} onChange={(e) => setBpDia(e.target.value)} />
-                  <input className="border p-2 rounded-lg text-sm" placeholder="Pulse BPM" value={pulse} onChange={(e) => setPulse(e.target.value)} />
-                  <input className="border p-2 rounded-lg text-sm" placeholder="SpO2 %" value={spo2} onChange={(e) => setSpo2(e.target.value)} />
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 mb-1">BP Systolic (mmHg)</label>
+                    <input className="w-full border p-2 rounded-lg text-sm" placeholder="BP Systolic" value={bpSys} onChange={(e) => setBpSys(e.target.value)} />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 mb-1">BP Diastolic (mmHg)</label>
+                    <input className="w-full border p-2 rounded-lg text-sm" placeholder="BP Diastolic" value={bpDia} onChange={(e) => setBpDia(e.target.value)} />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 mb-1">Pulse BPM</label>
+                    <input className="w-full border p-2 rounded-lg text-sm" placeholder="Pulse BPM" value={pulse} onChange={(e) => setPulse(e.target.value)} />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 mb-1">SpO2 %</label>
+                    <input className="w-full border p-2 rounded-lg text-sm" placeholder="SpO2 %" value={spo2} onChange={(e) => setSpo2(e.target.value)} />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 mb-1">Height (cm)</label>
+                    <input type="number" step="0.1" className="w-full border p-2 rounded-lg text-sm" placeholder="Height in cm" value={heightCm} onChange={(e) => setHeightCm(e.target.value)} />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 mb-1">Weight (kg)</label>
+                    <input type="number" step="0.1" className="w-full border p-2 rounded-lg text-sm" placeholder="Weight in kg" value={weightKg} onChange={(e) => setWeightKg(e.target.value)} />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 mb-1">Calculated BMI (kg/m²)</label>
+                    <div className="w-full border bg-slate-50 p-2 rounded-lg text-sm font-medium text-slate-800">
+                      {computedBmi ? `${computedBmi} kg/m²` : "Enter height & weight"}
+                    </div>
+                  </div>
                 </div>
                 <button type="submit" className="px-4 py-2 rounded-lg bg-blue-700 text-white text-sm font-medium">
                   Save Vitals &amp; Assign Token
