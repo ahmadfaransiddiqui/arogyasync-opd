@@ -57,7 +57,7 @@ class ReceptionVisitCreate(BaseModel):
     abha_number: str | None = None
     abha_address: str | None = None
     optional_kyc_ref: str | None = None
-    receipt_number: str = Field(min_length=1, max_length=40)
+    receipt_number: str | None = Field(default=None, max_length=40)
     fee_amount_inr: float = Field(ge=0)
     consent_granted: bool = True
 
@@ -316,16 +316,43 @@ async def create_receipt_visit(
     )
     db.add(consent)
 
-    visit = OPDVisit(
-        clinic_id=payload.clinic_id,
-        patient_id=patient.id,
-        receipt_number=payload.receipt_number,
-        fee_amount_inr=payload.fee_amount_inr,
-        status=VisitStatus.RECEIPT_GENERATED,
-    )
-    db.add(visit)
-    await db.commit()
-    await db.refresh(visit)
+    from sqlalchemy.exc import IntegrityError
+
+    async def _next_unique_receipt(requested: str | None) -> str:
+        candidate = (requested or "").strip()
+        if not candidate:
+            ymd = datetime.now(timezone.utc).strftime("%Y%m%d")
+            candidate = f"RCPT-{ymd}-{uuid.uuid4().hex[:6].upper()}"
+        while True:
+            exists = (
+                await db.execute(select(OPDVisit.id).where(OPDVisit.receipt_number == candidate))
+            ).scalar_one_or_none()
+            if exists is None:
+                return candidate
+            ymd = datetime.now(timezone.utc).strftime("%Y%m%d")
+            candidate = f"RCPT-{ymd}-{uuid.uuid4().hex[:6].upper()}"
+
+    receipt_no = await _next_unique_receipt(payload.receipt_number)
+    for _attempt in range(5):
+        visit = OPDVisit(
+            clinic_id=payload.clinic_id,
+            patient_id=patient.id,
+            receipt_number=receipt_no,
+            fee_amount_inr=payload.fee_amount_inr,
+            status=VisitStatus.RECEIPT_GENERATED,
+        )
+        db.add(visit)
+        try:
+            await db.commit()
+            await db.refresh(visit)
+            break
+        except IntegrityError:
+            await db.rollback()
+            db.add(patient)
+            db.add(consent)
+            receipt_no = await _next_unique_receipt(None)
+    else:
+        raise HTTPException(status_code=409, detail="Could not allocate a unique receipt number")
     return {"visit_id": str(visit.id), "receipt_number": visit.receipt_number, "status": visit.status.value}
 
 

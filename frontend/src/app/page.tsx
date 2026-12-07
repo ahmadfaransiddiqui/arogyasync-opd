@@ -110,7 +110,7 @@ function isTabAllowedForRole(role: StaffRole, tab: WorkspaceTab): boolean {
   if (role === "ADMIN") return true;
   if (tab === "STAFF_ADMIN") return false;
   if (tab === "PRICE_COMPARATOR") {
-    return role === "PHARMACIST" || role === "MAIN_DOC";
+    return role === "PHARMACIST";
   }
   return role === tab;
 }
@@ -158,7 +158,7 @@ export default function HomePage() {
   const [fullName, setFullName] = useState("Rohan Sharma");
   const [mobileNumber, setMobileNumber] = useState("9876543210");
   const [gender, setGender] = useState("Male");
-  const [receiptNumber, setReceiptNumber] = useState("RCPT-100001");
+  const [receiptNumber, setReceiptNumber] = useState("");
   const [feeInr, setFeeInr] = useState("500");
 
   const [bpSys, setBpSys] = useState("120");
@@ -394,6 +394,11 @@ export default function HomePage() {
     setFeedback(`Generated fresh UHID-${ymd}-${suffix} for a new patient.`);
   }
 
+  function generateClientReceiptNo() {
+    const rand = Math.random().toString(36).slice(2, 8).toUpperCase();
+    return `RCPT-${rand}`;
+  }
+
   async function handleReceptionSubmit(e: React.FormEvent) {
     e.preventDefault();
     clearAlerts();
@@ -415,15 +420,10 @@ export default function HomePage() {
         }
       );
       setSelectedVisitId(res.visit_id);
-      setReceiptNumber(`RCPT-${Date.now().toString().slice(-6)}`);
       setFeedback(`Receipt ${res.receipt_number} created (${res.status})`);
-      setReceiptNumber((prev) => {
-        const match = prev.match(/^(.*?)(\d+)$/);
-        if (!match) return prev;
-        const [, prefix, digits] = match;
-        const nextNum = String(Number(digits) + 1).padStart(digits.length, "0");
-        return `${prefix}${nextNum}`;
-      });
+      setReceiptNumber(
+        generateClientReceiptNo()
+      );
       await loadQueue();
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : "Failed to create visit");
@@ -695,7 +695,7 @@ export default function HomePage() {
     e.preventDefault();
     clearAlerts();
     try {
-      const res = await apiFetch<BasketCompareResponse>("/pharmacy/price-comparator/basket", {
+      const res = await apiFetch<BasketCompareResponse>("/pharmacy/basket-compare", {
         method: "POST",
         body: JSON.stringify({
           items: [
@@ -713,6 +713,10 @@ export default function HomePage() {
       setErrorMsg(err instanceof Error ? err.message : "Price comparison failed");
     }
   }
+
+  useEffect(() => {
+    setReceiptNumber((prev) => prev || generateClientReceiptNo());
+  }, []);
 
   if (authChecking) {
     return (
