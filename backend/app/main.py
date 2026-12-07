@@ -1,3 +1,4 @@
+from sqlalchemy.orm import selectinload
 from app.price_comparator import BasketCompareRequest, compare_basket_prices
 import hashlib
 import uuid
@@ -487,6 +488,8 @@ async def sign_prescription(
     db.add(rx)
     await db.commit()
     await db.refresh(rx)
+    rx_stmt = select(Prescription).options(selectinload(Prescription.items)).where(Prescription.id == rx.id)
+    rx = (await db.execute(rx_stmt)).scalar_one()
     price_summary = await _persist_price_comparison(
         db,
         prescription_id=rx.id,
