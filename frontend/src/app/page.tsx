@@ -152,19 +152,42 @@ export default function HomePage() {
   const [selectedVisitId, setSelectedVisitId] = useState<string>("");
   const [queue, setQueue] = useState<QueueItem[]>([]);
   const [feedback, setFeedback] = useState<string>("");
+  const [errorMsg, setErrorMsg] = useState<string>("");
+  const feedbackRef = React.useRef<HTMLDivElement | null>(null);
+  const errorRef = React.useRef<HTMLDivElement | null>(null);
+  const [bannerFocusTick, setBannerFocusTick] = useState<number>(0);
 
   useEffect(() => {
     if (!feedback) return;
+    feedbackRef.current?.focus({ preventScroll: true });
     const timer = window.setTimeout(() => setFeedback(""), 4500);
-    return () => window.clearTimeout(timer);
-  }, [feedback]);
-  const [errorMsg, setErrorMsg] = useState<string>("");
+    const onFocusIn = (ev: FocusEvent) => {
+      if (feedbackRef.current && !feedbackRef.current.contains(ev.target as Node)) {
+        setFeedback("");
+      }
+    };
+    window.addEventListener("focusin", onFocusIn);
+    return () => {
+      window.clearTimeout(timer);
+      window.removeEventListener("focusin", onFocusIn);
+    };
+  }, [feedback, bannerFocusTick]);
 
   useEffect(() => {
     if (!errorMsg) return;
+    errorRef.current?.focus({ preventScroll: true });
     const timer = window.setTimeout(() => setErrorMsg(""), 4500);
-    return () => window.clearTimeout(timer);
-  }, [errorMsg]);
+    const onFocusIn = (ev: FocusEvent) => {
+      if (errorRef.current && !errorRef.current.contains(ev.target as Node)) {
+        setErrorMsg("");
+      }
+    };
+    window.addEventListener("focusin", onFocusIn);
+    return () => {
+      window.clearTimeout(timer);
+      window.removeEventListener("focusin", onFocusIn);
+    };
+  }, [errorMsg, bannerFocusTick]);
 
   const [uhid, setUhid] = useState("UHID-2001");
   const [fullName, setFullName] = useState("Rohan Sharma");
@@ -874,12 +897,28 @@ export default function HomePage() {
         </header>
 
         {feedback && (
-          <div className="p-3 rounded-lg bg-emerald-50 border border-emerald-200 text-emerald-900 text-sm">
+          <div
+            ref={feedbackRef}
+            tabIndex={0}
+            role="status"
+            aria-live="polite"
+            onFocus={() => setBannerFocusTick((t) => t + 1)}
+            onBlur={() => setFeedback("")}
+            className="p-3 rounded-lg bg-emerald-50 border border-emerald-200 text-emerald-900 text-sm focus:outline-none focus:ring-2 focus:ring-emerald-400"
+          >
             {feedback}
           </div>
         )}
         {errorMsg && (
-          <div className="p-3 rounded-lg bg-red-50 border border-red-200 text-red-900 text-sm">
+          <div
+            ref={errorRef}
+            tabIndex={0}
+            role="alert"
+            aria-live="assertive"
+            onFocus={() => setBannerFocusTick((t) => t + 1)}
+            onBlur={() => setErrorMsg("")}
+            className="p-3 rounded-lg bg-red-50 border border-red-200 text-red-900 text-sm focus:outline-none focus:ring-2 focus:ring-red-400"
+          >
             {errorMsg}
           </div>
         )}
