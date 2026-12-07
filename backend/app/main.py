@@ -756,6 +756,8 @@ async def get_daily_queue(
                     "spo2_percent": v.spo2_percent,
                     "temp_fahrenheit": v.temp_fahrenheit,
                     "weight_kg": v.weight_kg,
+                    "height_cm": v.height_cm,
+                    "bmi": v.bmi,
                 },
                 "chief_complaint": v.chief_complaint,
             }
@@ -1079,6 +1081,8 @@ async def v3_patient_history(
                 "spo2_percent": v.spo2_percent,
                 "temp_fahrenheit": v.temp_fahrenheit,
                 "weight_kg": v.weight_kg,
+                "height_cm": v.height_cm,
+                "bmi": v.bmi,
             },
             "workup": {
                 "chief_complaint": v.chief_complaint,
