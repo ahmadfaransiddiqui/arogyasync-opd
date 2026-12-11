@@ -1,5 +1,5 @@
 from sqlalchemy.orm import selectinload
-from app.price_comparator import BasketCompareRequest, compare_basket_prices
+from app.price_comparator import BasketCompareRequest, compare_basket_prices, SplitOrderRequest, evaluate_six_month_validity
 import hashlib
 import uuid
 from contextlib import asynccontextmanager
@@ -915,6 +915,54 @@ async def compare_saved_prescription_basket(
     return {"prescription_id": str(rx.id), **comparison}
 
 
+@app.post("/pharmacy/basket-split-order")
+async def pharmacy_basket_split_order(
+    payload: SplitOrderRequest,
+    _: StaffActor = Depends(
+        require_roles(StaffRole.PHARMACIST, StaffRole.MAIN_DOC, StaffRole.WORKUP_DOC, StaffRole.RECEPTION)
+    ),
+):
+    from app.price_comparator import compare_split_order_prices
+
+    return compare_split_order_prices(payload)
+
+
+@app.get("/prescriptions/{prescription_id}/split-order")
+async def compare_saved_prescription_split_order(
+    prescription_id: uuid.UUID,
+    local_bridge_days: int = 2,
+    db: AsyncSession = Depends(get_db),
+    _: StaffActor = Depends(
+        require_roles(StaffRole.PHARMACIST, StaffRole.MAIN_DOC, StaffRole.WORKUP_DOC, StaffRole.RECEPTION)
+    ),
+):
+    from app.price_comparator import SplitOrderRequest, BasketQueryItem, compare_split_order_prices
+
+    rx = (await db.execute(select(Prescription).where(Prescription.id == prescription_id))).scalar_one_or_none()
+    if rx is None:
+        raise HTTPException(status_code=404, detail="Prescription not found")
+
+    items = (
+        await db.execute(select(PrescriptionItem).where(PrescriptionItem.prescription_id == rx.id))
+    ).scalars().all()
+
+    if not items:
+        raise HTTPException(status_code=400, detail="Prescription has no medication items")
+
+    query_items = [
+        BasketQueryItem(
+            salt_composition=it.salt_composition,
+            dosage_strength=it.dosage_strength,
+            quantity_units=max(1, it.duration_days),
+            prescribed_days=it.duration_days,
+            frequency_en=it.frequency_en,
+        )
+        for it in items
+    ]
+    comparison = compare_split_order_prices(SplitOrderRequest(items=query_items, local_bridge_days=local_bridge_days))
+    return {"prescription_id": str(rx.id), **comparison}
+
+
 from pydantic import BaseModel as _BaseModel
 
 
@@ -962,16 +1010,22 @@ async def _resolve_patient_by_keys(
     if mobile_number and mobile_number.strip():
         patient = (
             await db.execute(
-                select(Patient).where(Patient.mobile_number == mobile_number.strip())
+                select(Patient)
+                .where(Patient.mobile_number == mobile_number.strip())
+                .order_by(Patient.created_at.desc())
             )
-        ).scalar_one_or_none()
+        ).scalars().first()
         if patient:
             return patient, "MOBILE_NUMBER"
 
     if uhid and uhid.strip():
         patient = (
-            await db.execute(select(Patient).where(Patient.uhid == uhid.strip()))
-        ).scalar_one_or_none()
+            await db.execute(
+                select(Patient)
+                .where(Patient.uhid == uhid.strip())
+                .order_by(Patient.created_at.desc())
+            )
+        ).scalars().first()
         if patient:
             return patient, "UHID"
 

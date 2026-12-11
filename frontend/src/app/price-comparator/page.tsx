@@ -33,7 +33,35 @@ interface BasketCompareResponse {
   lowest_basket_total_inr: number;
   highest_basket_total_inr: number;
   total_potential_savings_inr: number;
-          items: BasketLineResult[];
+  items: BasketLineResult[];
+}
+
+interface SplitOrderItemResult {
+  salt_composition: string;
+  dosage_strength: string;
+  canonical_salt_key: string;
+  total_required_units: number;
+  local_bridge_units: number;
+  online_units: number;
+  local_packs: number;
+  online_packs: number;
+  local_total_inr: number;
+  online_total_inr: number;
+  combined_total_inr: number;
+  best_local_platform: string;
+  best_online_platform: string;
+  savings_vs_local_only_inr: number;
+  savings_vs_online_only_inr: number;
+}
+
+interface SplitOrderResponse {
+  recommended_strategy: "SPLIT_ORDER" | "LOCAL_ONLY" | "ONLINE_ONLY";
+  total_local_only_inr: number;
+  total_online_only_inr: number;
+  total_split_order_inr: number;
+  total_savings_vs_local_only_inr: number;
+  total_savings_vs_online_only_inr: number;
+  items: SplitOrderItemResult[];
 }
 
 import AuthGate from "@/components/AuthGate";
@@ -47,6 +75,12 @@ function DedicatedPriceComparatorPage() {
   ]);
   const [result, setResult] = useState<BasketCompareResponse | null>(null);
   const [errorMsg, setErrorMsg] = useState<string>("");
+
+  // Split-Order Optimizer state
+  const [splitOrderBridgeDays, setSplitOrderBridgeDays] = useState(2);
+  const [splitOrderConfirmedDays, setSplitOrderConfirmedDays] = useState<number | null>(null);
+  const [splitOrderResult, setSplitOrderResult] = useState<SplitOrderResponse | null>(null);
+  const [splitOrderLoading, setSplitOrderLoading] = useState(false);
 
   useEffect(() => {
     if (!errorMsg) return;
@@ -89,6 +123,36 @@ function DedicatedPriceComparatorPage() {
       setErrorMsg(err instanceof Error ? err.message : "Failed to compare basket");
     } finally {
       setLoading(false);
+    }
+  }
+
+  async function handleSplitOrder(e: React.FormEvent) {
+    e.preventDefault();
+    setErrorMsg("");
+    setSplitOrderLoading(true);
+    try {
+      const cleaned = rows
+        .map((r) => ({
+          salt_composition: r.salt_composition.trim(),
+          dosage_strength: r.dosage_strength.trim(),
+          quantity_units: Math.max(1, Number(r.quantity_units) || 1),
+          prescribed_days: splitOrderConfirmedDays || undefined,
+        }))
+        .filter((r) => r.salt_composition && r.dosage_strength);
+
+      const data = await apiFetch<SplitOrderResponse>("/pharmacy/basket-split-order", {
+        method: "POST",
+        body: JSON.stringify({
+          items: cleaned,
+          local_bridge_days: splitOrderBridgeDays,
+          confirmed_days: splitOrderConfirmedDays || undefined,
+        }),
+      });
+      setSplitOrderResult(data);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : "Split-order optimization failed");
+    } finally {
+      setSplitOrderLoading(false);
     }
   }
 
@@ -225,6 +289,158 @@ function DedicatedPriceComparatorPage() {
             </div>
           </section>
         )}
+
+        {/* Smart Split-Order Optimizer */}
+        <hr className="border-slate-200" />
+        <div className="space-y-4">
+          <h2 className="text-lg font-semibold text-violet-800">Smart Split-Order Optimizer</h2>
+          <form onSubmit={handleSplitOrder} className="bg-white p-6 rounded-xl border border-slate-200 shadow-sm space-y-4">
+            <div className="space-y-3">
+              {rows.map((row, idx) => (
+                <div key={idx} className="grid grid-cols-1 sm:grid-cols-12 gap-3 items-center">
+                  <input
+                    className="sm:col-span-4 border border-slate-300 rounded-lg px-3 py-2 text-sm"
+                    placeholder="Salt composition (e.g., Paracetamol)"
+                    value={row.salt_composition}
+                    onChange={(e) => updateRow(idx, { salt_composition: e.target.value })}
+                  />
+                  <input
+                    className="sm:col-span-3 border border-slate-300 rounded-lg px-3 py-2 text-sm"
+                    placeholder="Strength (e.g., 650 mg)"
+                    value={row.dosage_strength}
+                    onChange={(e) => updateRow(idx, { dosage_strength: e.target.value })}
+                  />
+                  <input
+                    type="number"
+                    min={1}
+                    className="sm:col-span-2 border border-slate-300 rounded-lg px-3 py-2 text-sm"
+                    value={row.quantity_units}
+                    onChange={(e) => updateRow(idx, { quantity_units: Number(e.target.value) || 1 })}
+                  />
+                  <button
+                    type="button"
+                    onClick={() => removeRow(idx)}
+                    className="sm:col-span-3 px-3 py-2 rounded-lg border border-slate-300 text-sm text-slate-700 hover:bg-slate-100"
+                  >
+                    Remove
+                  </button>
+                </div>
+              ))}
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-5 gap-3 pt-2">
+              <button
+                type="button"
+                onClick={addRow}
+                className="px-4 py-2 rounded-lg border border-slate-300 bg-white text-sm font-medium hover:bg-slate-100"
+              >
+                + Add Medicine Row
+              </button>
+              <input
+                type="number"
+                min={0}
+                max={14}
+                className="border border-slate-300 rounded-lg px-3 py-2 text-sm"
+                placeholder="Bridge Days (0-14)"
+                value={splitOrderBridgeDays}
+                onChange={(e) => setSplitOrderBridgeDays(Math.min(14, Math.max(0, Number(e.target.value) || 0)))}
+              />
+              <input
+                type="number"
+                min={1}
+                max={180}
+                className="border border-slate-300 rounded-lg px-3 py-2 text-sm"
+                placeholder="Confirmed Days (optional)"
+                value={splitOrderConfirmedDays || ""}
+                onChange={(e) => setSplitOrderConfirmedDays(e.target.value ? Number(e.target.value) : null)}
+              />
+              <button
+                type="button"
+                onClick={() => setSplitOrderResult(null)}
+                className="px-4 py-2 rounded-lg border border-slate-300 text-sm font-medium hover:bg-slate-100"
+              >
+                Clear Results
+              </button>
+              <button
+                type="submit"
+                disabled={splitOrderLoading}
+                className="px-5 py-2 rounded-lg bg-violet-700 text-white text-sm font-medium hover:bg-violet-800 disabled:opacity-50"
+              >
+                {splitOrderLoading ? "Optimizing..." : "Optimize Split-Order"}
+              </button>
+            </div>
+          </form>
+
+          {splitOrderResult && (
+            <section className="bg-white p-6 rounded-xl border border-violet-200 shadow-sm space-y-4">
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-semibold text-slate-900">
+                  Smart Split-Order Optimizer
+                </span>
+                <span className={`px-2 py-0.5 rounded text-xs font-medium ${
+                  splitOrderResult.recommended_strategy === "SPLIT_ORDER" ? "bg-violet-700 text-white" :
+                  splitOrderResult.recommended_strategy === "LOCAL_ONLY" ? "bg-emerald-700 text-white" :
+                  "bg-blue-700 text-white"
+                }`}>
+                  {splitOrderResult.recommended_strategy}
+                </span>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-4 gap-4">
+                <div className="p-4 rounded-lg bg-white border border-slate-200">
+                  <div className="text-xs text-slate-500">Local Only Total</div>
+                  <div className="text-xl font-bold mt-1 text-slate-900">
+                    ₹{splitOrderResult.total_local_only_inr}
+                  </div>
+                </div>
+                <div className="p-4 rounded-lg bg-white border border-slate-200">
+                  <div className="text-xs text-slate-500">Online Only Total</div>
+                  <div className="text-xl font-bold mt-1 text-blue-800">
+                    ₹{splitOrderResult.total_online_only_inr}
+                  </div>
+                </div>
+                <div className="p-4 rounded-lg bg-white border border-slate-200">
+                  <div className="text-xs text-slate-500">Split-Order Total</div>
+                  <div className="text-xl font-bold mt-1 text-violet-800">
+                    ₹{splitOrderResult.total_split_order_inr}
+                  </div>
+                </div>
+                <div className="p-4 rounded-lg bg-emerald-50 border border-emerald-200">
+                  <div className="text-xs text-emerald-800">Savings vs Best</div>
+                  <div className="text-xl font-bold text-emerald-700 mt-1">
+                    ₹{Math.max(splitOrderResult.total_savings_vs_local_only_inr, splitOrderResult.total_savings_vs_online_only_inr)}
+                  </div>
+                </div>
+              </div>
+
+              <div className="space-y-3">
+                {splitOrderResult.items.map((item, idx) => (
+                  <div key={idx} className="border border-slate-200 rounded-lg p-4 space-y-3">
+                    <div className="font-semibold text-sm">
+                      {item.salt_composition} ({item.dosage_strength}) — Total Units: {item.total_required_units}
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 text-xs">
+                      <div className="p-3 rounded bg-emerald-50 border border-emerald-200">
+                        <div className="font-semibold text-emerald-900">Local Bridge ({item.best_local_platform})</div>
+                        <div>Packs: {item.local_packs} × {item.local_bridge_units / item.local_packs} units = {item.local_bridge_units} units</div>
+                        <div className="font-mono mt-1 text-slate-900">₹{item.local_total_inr}</div>
+                      </div>
+                      <div className="p-3 rounded bg-blue-50 border border-blue-200">
+                        <div className="font-semibold text-blue-900">Online ({item.best_online_platform})</div>
+                        <div>Packs: {item.online_packs} × {item.online_units / item.online_packs} units = {item.online_units} units</div>
+                        <div className="font-mono mt-1 text-slate-900">₹{item.online_total_inr}</div>
+                      </div>
+                    </div>
+                    <div className="text-xs text-slate-600 flex flex-wrap gap-4">
+                      <span>Combined: <strong>₹{item.combined_total_inr}</strong></span>
+                      <span>vs Local: <strong className={item.savings_vs_local_only_inr > 0 ? "text-emerald-700" : "text-red-700"}>₹{item.savings_vs_local_only_inr > 0 ? "+" : ""}{item.savings_vs_local_only_inr}</strong></span>
+                      <span>vs Online: <strong className={item.savings_vs_online_only_inr > 0 ? "text-emerald-700" : "text-red-700"}>₹{item.savings_vs_online_only_inr > 0 ? "+" : ""}{item.savings_vs_online_only_inr}</strong></span>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </section>
+          )}
+        </div>
       </div>
       <section className="mt-6 rounded-xl border border-slate-200 bg-white p-4 shadow-sm flex flex-wrap items-center justify-between gap-4 print:hidden">
         <div className="flex flex-wrap items-center gap-3">

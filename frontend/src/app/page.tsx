@@ -28,6 +28,7 @@ interface QueueItem {
   status: string;
   patient_name: string;
   uhid: string;
+  mobile_number?: string;
   vitals: {
     bp_systolic: number | null;
     bp_diastolic: number | null;
@@ -88,6 +89,34 @@ interface BasketCompareResponse {
   items: BasketLineResult[];
 }
 
+interface SplitOrderItemResult {
+  salt_composition: string;
+  dosage_strength: string;
+  canonical_salt_key: string;
+  total_required_units: number;
+  local_bridge_units: number;
+  online_units: number;
+  local_packs: number;
+  online_packs: number;
+  local_total_inr: number;
+  online_total_inr: number;
+  combined_total_inr: number;
+  best_local_platform: string;
+  best_online_platform: string;
+  savings_vs_local_only_inr: number;
+  savings_vs_online_only_inr: number;
+}
+
+interface SplitOrderResponse {
+  recommended_strategy: "SPLIT_ORDER" | "LOCAL_ONLY" | "ONLINE_ONLY";
+  total_local_only_inr: number;
+  total_online_only_inr: number;
+  total_split_order_inr: number;
+  total_savings_vs_local_only_inr: number;
+  total_savings_vs_online_only_inr: number;
+  items: SplitOrderItemResult[];
+}
+
 interface ManagedStaffSummary {
   username: string;
   full_name: string;
@@ -125,6 +154,7 @@ type DoctorHistoryPayload = {
     status: string;
     chief_complaint?: string | null;
     known_allergies?: string | null;
+    prescription?: { diagnosis_text: string; signed_at: string; items_count?: number } | null;
   } | null;
   past_visits?: Array<{
     visit_id: string;
@@ -151,6 +181,8 @@ export default function HomePage() {
   const [clinicId, setClinicId] = useState("CLINIC-01");
   const [selectedVisitId, setSelectedVisitId] = useState<string>("");
   const [queue, setQueue] = useState<QueueItem[]>([]);
+  const [queueFilter, setQueueFilter] = useState<string>("");
+  const [latestPerUhid, setLatestPerUhid] = useState<boolean>(true);
   const [feedback, setFeedback] = useState<string>("");
   const [errorMsg, setErrorMsg] = useState<string>("");
   const feedbackRef = React.useRef<HTMLDivElement | null>(null);
@@ -226,6 +258,12 @@ export default function HomePage() {
   const [compStrength, setCompStrength] = useState("650 mg");
   const [compQty, setCompQty] = useState("15");
   const [basketResult, setBasketResult] = useState<BasketCompareResponse | null>(null);
+
+  // Split-Order Optimizer state
+  const [splitOrderBridgeDays, setSplitOrderBridgeDays] = useState(2);
+  const [splitOrderConfirmedDays, setSplitOrderConfirmedDays] = useState<number | null>(null);
+  const [splitOrderResult, setSplitOrderResult] = useState<SplitOrderResponse | null>(null);
+  const [splitOrderLoading, setSplitOrderLoading] = useState(false);
 
   const [staffUsername, setStaffUsername] = useState("");
   const [staffFullName, setStaffFullName] = useState("");
@@ -479,13 +517,26 @@ export default function HomePage() {
     clearAlerts();
     if (!selectedVisitId) return setErrorMsg("Select a visit from the queue first.");
     const currentItem = queue.find((q) => q.visit_id === selectedVisitId);
-    if (currentItem && currentItem.status !== "RECEIPT_GENERATED") {
+    const pastNursingStatuses = new Set([
+      "VITALS_RECORDED",
+      "WORKUP_IN_PROGRESS",
+      "READY_FOR_DOCTOR",
+      "IN_CONSULTATION",
+      "RX_SIGNED",
+      "DISPENSED",
+    ]);
+    if (currentItem && pastNursingStatuses.has(currentItem.status)) {
       if (currentItem.prescription_id) {
         await handleLoadPrescriptionPriceComparison(currentItem.prescription_id);
       }
-      return setFeedback(
-        `Visit is already at ${currentItem.status} (vitals/token already recorded). Loaded existing prescription & 6M comparison if available.`
+      const confirmed = window.confirm(
+        `Visit (${currentItem.uhid}) is already at ${currentItem.status}. Record/update vitals anyway?`
       );
+      if (!confirmed) {
+        return setFeedback(
+          `Kept existing ${currentItem.status} state for ${currentItem.uhid}. Loaded existing prescription & 6M comparison if available.`
+        );
+      }
     }
     try {
       const res = await apiFetch<{ token_number: number; status: string }>(
@@ -515,17 +566,29 @@ export default function HomePage() {
     clearAlerts();
     if (!selectedVisitId) return setErrorMsg("Select a visit from the queue first.");
     const currentItem = queue.find((q) => q.visit_id === selectedVisitId);
-    if (
-      currentItem &&
-      currentItem.status !== "VITALS_RECORDED" &&
-      currentItem.status !== "WORKUP_IN_PROGRESS"
-    ) {
+    const pastWorkupStatuses = new Set([
+      "READY_FOR_DOCTOR",
+      "IN_CONSULTATION",
+      "RX_SIGNED",
+      "DISPENSED",
+    ]);
+    if (currentItem && currentItem.status === "RECEIPT_GENERATED") {
+      return setErrorMsg(
+        `Visit (${currentItem.uhid}) is still at RECEIPT_GENERATED — record vitals & issue a token in Nursing first before work-up.`
+      );
+    }
+    if (currentItem && pastWorkupStatuses.has(currentItem.status)) {
       if (currentItem.prescription_id) {
         await handleLoadPrescriptionPriceComparison(currentItem.prescription_id);
       }
-      return setFeedback(
-        `Visit is already at ${currentItem.status} (work-up already completed or past triage).`
+      const confirmed = window.confirm(
+        `Visit (${currentItem.uhid}) is already at ${currentItem.status}. Save/update work-up intake anyway?`
       );
+      if (!confirmed) {
+        return setFeedback(
+          `Kept existing ${currentItem.status} state for ${currentItem.uhid} (work-up already completed or past triage).`
+        );
+      }
     }
     try {
       const res = await apiFetch<{ status: string }>(
@@ -588,13 +651,23 @@ export default function HomePage() {
     clearAlerts();
     if (!selectedVisitId) return setErrorMsg("Select a visit from the queue first.");
     const currentItem = queue.find((q) => q.visit_id === selectedVisitId);
-    if (currentItem && currentItem.status !== "READY_FOR_DOCTOR") {
+    const pastConsultStatuses = new Set([
+      "IN_CONSULTATION",
+      "RX_SIGNED",
+      "DISPENSED",
+    ]);
+    if (currentItem && pastConsultStatuses.has(currentItem.status)) {
       if (currentItem.prescription_id) {
         await handleLoadPrescriptionPriceComparison(currentItem.prescription_id);
       }
-      return setFeedback(
-        `Visit is already at ${currentItem.status} (no need to re-start consultation).`
+      const confirmed = window.confirm(
+        `Visit (${currentItem.uhid}) is already at ${currentItem.status}. Start/re-open consultation anyway?`
       );
+      if (!confirmed) {
+        return setFeedback(
+          `Kept existing ${currentItem.status} state for ${currentItem.uhid}.`
+        );
+      }
     }
     try {
       const res = await apiFetch<{ status: string }>(
@@ -615,11 +688,22 @@ export default function HomePage() {
     const currentItem = queue.find((q) => q.visit_id === selectedVisitId);
     if (currentItem?.prescription_id) {
       await handleLoadPrescriptionPriceComparison(currentItem.prescription_id);
-      return setFeedback(
-        `This visit already has a signed prescription (${currentItem.prescription_id}). Loaded its 6M validity & price comparison.`
+      const confirmed = window.confirm(
+        `Visit (${currentItem.uhid}) already has prescription ${currentItem.prescription_id} (status: ${currentItem.status}). Sign another prescription anyway?`
       );
+      if (!confirmed) {
+        return setFeedback(
+          `Kept existing signed prescription (${currentItem.prescription_id}) for ${currentItem.uhid}. Loaded its 6M validity & price comparison.`
+        );
+      }
     }
     try {
+      if (currentItem?.status === "READY_FOR_DOCTOR") {
+        await apiFetch<{ visit_id: string; status: string }>(
+          `/doctor/visits/${selectedVisitId}/start-consultation`,
+          { method: "POST" }
+        );
+      }
       const res = await apiFetch<{ prescription_id: string; status: string }>(
         `/doctor/visits/${selectedVisitId}/sign-rx`,
         {
@@ -680,26 +764,141 @@ export default function HomePage() {
     }
   }
 
-  async function handlePharmacyLookupV3(e: React.FormEvent) {
-    e.preventDefault();
-    try {
-      const params = new URLSearchParams();
-      if (pharmAbhaKey.trim()) params.set("abha_id", pharmAbhaKey.trim());
-      if (lookupMobile.trim()) params.set("mobile_number", lookupMobile.trim());
-      const res = await apiFetch<{ prescriptions?: typeof rxRecords }>(
-        `/v3/pharmacy/prescriptions-6m?${params.toString()}`
-      );
-      if (res.prescriptions) {
-        setRxRecords(res.prescriptions);
+  function handlePrintVisitSummary() {
+    if (!selectedVisitId) {
+      return setErrorMsg("Select a visit from the queue first.");
+    }
+    const visit = queue.find((q) => q.visit_id === selectedVisitId);
+    if (!visit) {
+      return setErrorMsg("Visit not found in queue.");
+    }
+
+    const patientName = visit.patient_name;
+    const uhid = visit.uhid;
+    const receiptNumber = visit.receipt_number;
+    const tokenNumber = visit.token_number;
+    const status = visit.status;
+    const chiefComplaint = visit.chief_complaint || "—";
+    const vitals = visit.vitals;
+
+    // Build prescription info if available
+    let prescriptionHtml = "";
+    if (createdRxId && priceComparison) {
+      const items = (priceComparison.quotes || []).filter((q: any) => q.is_best_for_item);
+      if (items.length > 0) {
+        prescriptionHtml = `
+          <h3 style="margin: 16px 0 8px; font-size: 14px; color: #1e293b;">Prescription (Price Comparison)</h3>
+          <table style="width: 100%; border-collapse: collapse; font-size: 11px;">
+            <thead>
+              <tr style="background: #f1f5f9;">
+                <th style="padding: 4px 8px; border: 1px solid #e2e8f0; text-align: left;">Medicine</th>
+                <th style="padding: 4px 8px; border: 1px solid #e2e8f0; text-align: left;">Strength</th>
+                <th style="padding: 4px 8px; border: 1px solid #e2e8f0; text-align: left;">Best Platform</th>
+                <th style="padding: 4px 8px; border: 1px solid #e2e8f0; text-align: right;">Total (₹)</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${items.map((q: any) => `
+                <tr>
+                  <td style="padding: 4px 8px; border: 1px solid #e2e8f0;">${q.canonical_salt_key || q.brand_name}</td>
+                  <td style="padding: 4px 8px; border: 1px solid #e2e8f0;">${q.dosage_strength}</td>
+                  <td style="padding: 4px 8px; border: 1px solid #e2e8f0;">${q.platform_name}</td>
+                  <td style="padding: 4px 8px; border: 1px solid #e2e8f0; text-align: right;">${q.total_line_inr.toFixed(2)}</td>
+                </tr>
+              `).join("")}
+            </tbody>
+          </table>
+          <p style="margin-top: 8px; font-size: 11px; color: #64748b;">Best Basket Total: <strong>₹${priceComparison.best_total_inr?.toFixed(2)}</strong> | Savings: <strong>₹${priceComparison.estimated_savings_inr?.toFixed(2)}</strong> | Valid: ${priceComparison.is_within_6m ? "Yes (<6M)" : "No (>6M)"}</p>
+        `;
       }
-    } catch {
-      // Fallback to existing mobile lookup
+    } else if (doctorHistory?.current_visit?.prescription) {
+      prescriptionHtml = `
+        <h3 style="margin: 16px 0 8px; font-size: 14px; color: #1e293b;">Prescription</h3>
+        <p style="font-size: 11px; color: #475569;">Diagnosis: ${doctorHistory.current_visit.prescription.diagnosis_text}</p>
+        <p style="font-size: 11px; color: #475569;">Signed: ${doctorHistory.current_visit.prescription.signed_at}</p>
+      `;
+    }
+
+    const printHtml = `
+      <!DOCTYPE html>
+      <html>
+      <head>
+        <title>Visit Summary - ${receiptNumber}</title>
+        <style>
+          body { font-family: system-ui, -apple-system, sans-serif; margin: 24px; color: #1e293b; line-height: 1.5; }
+          .header { border-bottom: 2px solid #334155; padding-bottom: 16px; margin-bottom: 24px; }
+          .clinic { font-size: 18px; font-weight: 700; color: #0f172a; margin: 0; }
+          .subtitle { font-size: 12px; color: #64748b; margin: 4px 0 0; }
+          .section { margin-bottom: 20px; }
+          .section-title { font-size: 13px; font-weight: 600; color: #334155; text-transform: uppercase; letter-spacing: 0.5px; margin-bottom: 8px; border-bottom: 1px solid #e2e8f0; padding-bottom: 4px; }
+          .row { display: flex; gap: 24px; margin-bottom: 8px; flex-wrap: wrap; }
+          .field { flex: 1; min-width: 180px; }
+          .label { font-size: 10px; color: #94a3b8; text-transform: uppercase; letter-spacing: 0.5px; }
+          .value { font-size: 13px; font-weight: 500; }
+          .vitals-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 12px; }
+          .vital-item { background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 6px; padding: 8px 12px; }
+          .vital-label { font-size: 10px; color: #94a3b8; text-transform: uppercase; }
+          .vital-value { font-size: 14px; font-weight: 600; color: #0f172a; }
+          @media print { body { margin: 0; } .no-print { display: none !important; } }
+          .print-btn { position: fixed; top: 16px; right: 16px; padding: 8px 16px; background: #334155; color: white; border: none; border-radius: 4px; cursor: pointer; font-size: 12px; }
+        </style>
+      </head>
+      <body>
+        <button class="print-btn no-print" onclick="window.print()">Print / Save PDF</button>
+        <div class="header">
+          <h1 class="clinic">ArogyaSync OPD — Visit Summary</h1>
+          <p class="subtitle">Receipt: ${receiptNumber} | Token: ${tokenNumber ?? "N/A"} | Status: ${status} | Date: ${new Date().toLocaleDateString()}</p>
+        </div>
+        <div class="section">
+          <div class="section-title">Patient Details</div>
+          <div class="row">
+            <div class="field"><div class="label">Name</div><div class="value">${patientName}</div></div>
+            <div class="field"><div class="label">UHID</div><div class="value">${uhid}</div></div>
+            <div class="field"><div class="label">Visit ID</div><div class="value">${selectedVisitId}</div></div>
+          </div>
+        </div>
+        <div class="section">
+          <div class="section-title">Clinical Notes</div>
+          <div class="field" style="background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 6px; padding: 12px; font-size: 12px;">
+            <div class="label">Chief Complaint</div>
+            <div class="value" style="margin-top: 4px; font-weight: 400;">${chiefComplaint}</div>
+          </div>
+        </div>
+        <div class="section">
+          <div class="section-title">Vitals</div>
+          <div class="vitals-grid">
+            <div class="vital-item"><div class="vital-label">BP Systolic</div><div class="vital-value">${vitals.bp_systolic ?? "—"} mmHg</div></div>
+            <div class="vital-item"><div class="vital-label">BP Diastolic</div><div class="vital-value">${vitals.bp_diastolic ?? "—"} mmHg</div></div>
+            <div class="vital-item"><div class="vital-label">Pulse</div><div class="vital-value">${vitals.pulse_bpm ?? "—"} bpm</div></div>
+            <div class="vital-item"><div class="vital-label">SpO₂</div><div class="vital-value">${vitals.spo2_percent ?? "—"}%</div></div>
+            <div class="vital-item"><div class="vital-label">Temperature</div><div class="vital-value">${vitals.temp_fahrenheit ?? "—"} °F</div></div>
+            <div class="vital-item"><div class="vital-label">Weight</div><div class="vital-value">${vitals.weight_kg ?? "—"} kg</div></div>
+          </div>
+        </div>
+        ${prescriptionHtml}
+        <div class="section no-print" style="margin-top: 32px; padding-top: 16px; border-top: 1px dashed #cbd5e1; font-size: 11px; color: #94a3b8; text-align: center;">
+          Generated by ArogyaSync OPD — ${new Date().toLocaleString()}
+        </div>
+      </body>
+      </html>
+    `;
+
+    const printWindow = window.open("", "_blank", "width=800,height=1000");
+    if (printWindow) {
+      printWindow.document.write(printHtml);
+      printWindow.document.close();
+      printWindow.focus();
+      // Auto-trigger print after a short delay
+      setTimeout(() => printWindow.print(), 300);
+      setFeedback("Opened printable visit summary");
+    } else {
+      setErrorMsg("Popup blocked. Please allow popups for this site.");
     }
   }
 
   async function handlePharmacyReorderV3(prescriptionId: string) {
     try {
-      await apiFetch(`/v3/prescriptions/${encodeURIComponent(prescriptionId)}/reorder`, {
+      await apiFetch(`/prescriptions/${encodeURIComponent(prescriptionId)}/reorder`, {
         method: "POST",
         body: JSON.stringify({
           confirmed_days: pharmReorderDays,
@@ -721,7 +920,7 @@ export default function HomePage() {
         `/pharmacy/prescriptions/by-mobile/${encodeURIComponent(lookupMobile)}`
       );
       setRxRecords(res.prescriptions);
-      setFeedback(`Found ${res.prescriptions.length} prescription(s) in 6-month window`);
+      setFeedback(res.prescriptions.length > 0 ? `Found ${res.prescriptions.length} prescription(s) in 6-month window` : `No 6-month prescriptions found for ${lookupMobile.trim() || "mobile"}`);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : "Lookup failed");
     }
@@ -729,6 +928,12 @@ export default function HomePage() {
 
   async function handleDispenseItem(itemId: string) {
     clearAlerts();
+    const confirmed = window.confirm(
+      `Confirm dispensing prescription item (${itemId})?`
+    );
+    if (!confirmed) {
+      return setFeedback("Dispense action cancelled.");
+    }
     try {
       const res = await apiFetch<{ status: string; dispensed_count: number }>(
         "/pharmacy/dispense",
@@ -765,6 +970,53 @@ export default function HomePage() {
       setFeedback("Basket price comparison completed");
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : "Price comparison failed");
+    }
+  }
+
+  async function handleSplitOrderBasket(e: React.FormEvent) {
+    e.preventDefault();
+    clearAlerts();
+    setSplitOrderLoading(true);
+    try {
+      const res = await apiFetch<SplitOrderResponse>("/pharmacy/basket-split-order", {
+        method: "POST",
+        body: JSON.stringify({
+          items: [
+            {
+              salt_composition: compSalt,
+              dosage_strength: compStrength,
+              quantity_units: Number(compQty) || 10,
+              prescribed_days: splitOrderConfirmedDays || undefined,
+              frequency_en: freqEn,
+              confirmed_days: splitOrderConfirmedDays || undefined,
+            },
+          ],
+          local_bridge_days: splitOrderBridgeDays,
+          confirmed_days: splitOrderConfirmedDays || undefined,
+        }),
+      });
+      setSplitOrderResult(res);
+      setFeedback("Split-order optimization completed");
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : "Split-order optimization failed");
+    } finally {
+      setSplitOrderLoading(false);
+    }
+  }
+
+  async function handleSplitOrderPrescription(prescriptionId: string) {
+    clearAlerts();
+    setSplitOrderLoading(true);
+    try {
+      const res = await apiFetch<SplitOrderResponse>(
+        `/prescriptions/${prescriptionId}/split-order?local_bridge_days=${splitOrderBridgeDays}`
+      );
+      setSplitOrderResult(res);
+      setFeedback("Split-order optimization completed for prescription");
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : "Split-order optimization failed");
+    } finally {
+      setSplitOrderLoading(false);
     }
   }
 
@@ -1098,7 +1350,18 @@ export default function HomePage() {
               <form onSubmit={handleNursingVitals} className="space-y-4">
                 <h2 className="text-lg font-semibold">Nursing Station — Record Vitals &amp; Issue Token</h2>
                 <p className="text-xs font-medium text-blue-800 bg-blue-50 border border-blue-200 rounded-md px-3 py-1.5">Handoff: Vitals + Queue Token -&gt; Work-Up File &amp; Receipt Handoff</p>
-                <p className="text-xs text-slate-500 font-mono">Selected Visit: {selectedVisitId || "None"}</p>
+                {(() => {
+                  const activeItem = queue.find((q) => q.visit_id === selectedVisitId);
+                  if (!selectedVisitId) {
+                    return <p className="text-xs text-slate-500 font-mono">Selected Visit: None</p>;
+                  }
+                  return (
+                    <p className="text-xs text-slate-600 font-mono">
+                      Selected UHID: <strong className="text-slate-900">{activeItem?.uhid || selectedVisitId}</strong>
+                      {activeItem ? ` (${activeItem.patient_name} • ${activeItem.status})` : ""} • Visit ID: {selectedVisitId}
+                    </p>
+                  );
+                })()}
                 <div className="grid grid-cols-2 sm:grid-cols-4 gap-4">
                   <div>
                     <label className="block text-xs font-medium text-slate-700 mb-1">BP Systolic (mmHg)</label>
@@ -1141,7 +1404,18 @@ export default function HomePage() {
               <form onSubmit={handleWorkupSubmit} className="space-y-4">
                 <h2 className="text-lg font-semibold">Work-Up Doctor — Intake &amp; Triage</h2>
                 <p className="text-xs font-medium text-amber-900 bg-amber-50 border border-amber-200 rounded-md px-3 py-1.5">Handoff: Triage Complete -&gt; File Returned to Nursing Station for Main Doctor Call</p>
-                <p className="text-xs text-slate-500 font-mono">Selected Visit: {selectedVisitId || "None"}</p>
+                {(() => {
+                  const activeItem = queue.find((q) => q.visit_id === selectedVisitId);
+                  if (!selectedVisitId) {
+                    return <p className="text-xs text-slate-500 font-mono">Selected Visit: None</p>;
+                  }
+                  return (
+                    <p className="text-xs text-slate-600 font-mono">
+                      Selected UHID: <strong className="text-slate-900">{activeItem?.uhid || selectedVisitId}</strong>
+                      {activeItem ? ` (${activeItem.patient_name} • ${activeItem.status})` : ""} • Visit ID: {selectedVisitId}
+                    </p>
+                  );
+                })()}
                 <input className="w-full border p-2 rounded-lg text-sm" placeholder="Chief Complaint" value={complaint} onChange={(e) => setComplaint(e.target.value)} />
                 <input className="w-full border p-2 rounded-lg text-sm" placeholder="Known Allergies" value={allergies} onChange={(e) => setAllergies(e.target.value)} />
                 <button type="submit" className="px-4 py-2 rounded-lg bg-blue-700 text-white text-sm font-medium">
@@ -1238,6 +1512,13 @@ export default function HomePage() {
                     >
                       Get Bilingual + FHIR Bundle
                     </button>
+                    <button
+                      type="button"
+                      onClick={handlePrintVisitSummary}
+                      className="px-4 py-2 rounded-lg bg-slate-900 text-white text-sm font-medium hover:bg-slate-800"
+                    >
+                      Print / Save PDF Summary
+                    </button>
                   </div>
                 </form>
                 {bilingualPreview && (
@@ -1302,13 +1583,7 @@ export default function HomePage() {
                       className="w-16 border bg-white p-1 rounded text-xs"
                     />
                   </label>
-                  <button
-                    type="button"
-                    onClick={handlePharmacyLookupV3}
-                    className="px-3 py-1.5 rounded bg-slate-900 text-white font-medium hover:bg-slate-800"
-                  >
-                    v3 ABHA/Mobile 6M Lookup
-                  </button>
+
                 </div>
                 <form onSubmit={handlePharmacyLookup} className="flex gap-2">
                   <input
@@ -1349,12 +1624,82 @@ export default function HomePage() {
                             >
                               Dispense
                             </button>
+                            <button
+                              type="button"
+                              onClick={() => handleSplitOrderPrescription(rx.prescription_id)}
+                              disabled={splitOrderLoading}
+                              className="px-3 py-1 rounded bg-violet-700 text-white text-xs font-medium hover:bg-violet-800 disabled:opacity-50"
+                            >
+                              {splitOrderLoading ? "Optimizing..." : "Split-Order"}
+                            </button>
                           </div>
                         </div>
                       ))}
                     </div>
                   ))}
                 </div>
+                {splitOrderResult && (
+                  <div className="p-4 rounded-lg border border-violet-200 bg-violet-50/60 space-y-2 text-sm">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-semibold text-slate-900">
+                        Smart Split-Order Optimizer
+                      </span>
+                      <span className={`px-2 py-0.5 rounded text-xs font-medium ${
+                        splitOrderResult.recommended_strategy === "SPLIT_ORDER" ? "bg-violet-700 text-white" :
+                        splitOrderResult.recommended_strategy === "LOCAL_ONLY" ? "bg-emerald-700 text-white" :
+                        "bg-blue-700 text-white"
+                      }`}>
+                        {splitOrderResult.recommended_strategy}
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-4 gap-2 pt-1 text-xs">
+                      <div className="p-2 rounded bg-white border border-slate-200">
+                        <div className="text-slate-500">Local Only Total</div>
+                        <div className="font-semibold text-slate-900">₹{splitOrderResult.total_local_only_inr}</div>
+                      </div>
+                      <div className="p-2 rounded bg-white border border-slate-200">
+                        <div className="text-slate-500">Online Only Total</div>
+                        <div className="font-semibold text-blue-800">₹{splitOrderResult.total_online_only_inr}</div>
+                      </div>
+                      <div className="p-2 rounded bg-white border border-slate-200">
+                        <div className="text-slate-500">Split-Order Total</div>
+                        <div className="font-semibold text-violet-800">₹{splitOrderResult.total_split_order_inr}</div>
+                      </div>
+                      <div className="p-2 rounded bg-white border border-slate-200">
+                        <div className="text-slate-500">Savings vs Best</div>
+                        <div className="font-semibold text-emerald-800">
+                          ₹{Math.max(splitOrderResult.total_savings_vs_local_only_inr, splitOrderResult.total_savings_vs_online_only_inr)}
+                        </div>
+                      </div>
+                    </div>
+                    <div className="space-y-2">
+                      {splitOrderResult.items.map((item, idx) => (
+                        <div key={idx} className="border border-slate-200 rounded-lg p-3 space-y-2 bg-white">
+                          <div className="font-medium text-sm">
+                            {item.salt_composition} ({item.dosage_strength}) — Total Units: {item.total_required_units}
+                          </div>
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+                            <div className="p-2 rounded bg-emerald-50 border border-emerald-200">
+                              <div className="font-semibold text-emerald-900">Local Bridge ({item.best_local_platform})</div>
+                              <div>Packs: {item.local_packs} × {item.local_bridge_units / item.local_packs} units = {item.local_bridge_units} units</div>
+                              <div className="font-mono mt-1">₹{item.local_total_inr}</div>
+                            </div>
+                            <div className="p-2 rounded bg-blue-50 border border-blue-200">
+                              <div className="font-semibold text-blue-900">Online ({item.best_online_platform})</div>
+                              <div>Packs: {item.online_packs} × {item.online_units / item.online_packs} units = {item.online_units} units</div>
+                              <div className="font-mono mt-1">₹{item.online_total_inr}</div>
+                            </div>
+                          </div>
+                          <div className="text-xs text-slate-600 flex flex-wrap gap-4">
+                            <span>Combined: <strong>₹{item.combined_total_inr}</strong></span>
+                            <span>vs Local: <strong className={item.savings_vs_local_only_inr > 0 ? "text-emerald-700" : "text-red-700"}>₹{item.savings_vs_local_only_inr > 0 ? "+" : ""}{item.savings_vs_local_only_inr}</strong></span>
+                            <span>vs Online: <strong className={item.savings_vs_online_only_inr > 0 ? "text-emerald-700" : "text-red-700"}>₹{item.savings_vs_online_only_inr > 0 ? "+" : ""}{item.savings_vs_online_only_inr}</strong></span>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
                 {priceComparison && (
                   <div className="p-4 rounded-lg border border-emerald-200 bg-emerald-50/60 space-y-2 text-sm">
                     <div className="flex items-center justify-between gap-2">
@@ -1427,49 +1772,241 @@ export default function HomePage() {
                     ))}
                   </div>
                 )}
+                <hr className="border-slate-200" />
+                <div className="space-y-3">
+                  <h3 className="text-md font-semibold text-violet-800">Smart Split-Order Optimizer</h3>
+                  <div className="grid grid-cols-1 sm:grid-cols-5 gap-2">
+                    <input
+                      className="border p-2 rounded-lg text-sm"
+                      placeholder="Salt (e.g., Paracetamol)"
+                      value={compSalt}
+                      onChange={(e) => setCompSalt(e.target.value)}
+                    />
+                    <input
+                      className="border p-2 rounded-lg text-sm"
+                      placeholder="Strength (e.g., 650 mg)"
+                      value={compStrength}
+                      onChange={(e) => setCompStrength(e.target.value)}
+                    />
+                    <input
+                      type="number"
+                      min={1}
+                      className="border p-2 rounded-lg text-sm"
+                      placeholder="Units"
+                      value={compQty}
+                      onChange={(e) => setCompQty(e.target.value)}
+                    />
+                    <input
+                      type="number"
+                      min={0}
+                      max={14}
+                      className="border p-2 rounded-lg text-sm"
+                      placeholder="Bridge Days (0-14)"
+                      value={splitOrderBridgeDays}
+                      onChange={(e) => setSplitOrderBridgeDays(Math.min(14, Math.max(0, Number(e.target.value) || 0)))}
+                    />
+                    <input
+                      type="number"
+                      min={1}
+                      max={180}
+                      className="border p-2 rounded-lg text-sm"
+                      placeholder="Confirmed Days (optional)"
+                      value={splitOrderConfirmedDays || ""}
+                      onChange={(e) => setSplitOrderConfirmedDays(e.target.value ? Number(e.target.value) : null)}
+                    />
+                  </div>
+                  <div className="flex flex-wrap gap-3">
+                    <button
+                      type="button"
+                      onClick={handleSplitOrderBasket}
+                      disabled={splitOrderLoading}
+                      className="px-4 py-2 rounded-lg bg-violet-700 text-white text-sm font-medium hover:bg-violet-800 disabled:opacity-50"
+                    >
+                      {splitOrderLoading ? "Optimizing..." : "Optimize Split-Order"}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSplitOrderResult(null);
+                        setFeedback("Split-order results cleared");
+                      }}
+                      className="px-4 py-2 rounded-lg border border-slate-300 text-sm font-medium hover:bg-slate-100"
+                    >
+                      Clear Results
+                    </button>
+                  </div>
+                  {splitOrderResult && (
+                    <div className="p-4 rounded-lg border border-violet-200 bg-violet-50/60 space-y-2 text-sm">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-semibold text-slate-900">
+                          Smart Split-Order Optimizer
+                        </span>
+                        <span className={`px-2 py-0.5 rounded text-xs font-medium ${
+                          splitOrderResult.recommended_strategy === "SPLIT_ORDER" ? "bg-violet-700 text-white" :
+                          splitOrderResult.recommended_strategy === "LOCAL_ONLY" ? "bg-emerald-700 text-white" :
+                          "bg-blue-700 text-white"
+                        }`}>
+                          {splitOrderResult.recommended_strategy}
+                        </span>
+                      </div>
+                      <div className="grid grid-cols-1 sm:grid-cols-4 gap-2 pt-1 text-xs">
+                        <div className="p-2 rounded bg-white border border-slate-200">
+                          <div className="text-slate-500">Local Only Total</div>
+                          <div className="font-semibold text-slate-900">₹{splitOrderResult.total_local_only_inr}</div>
+                        </div>
+                        <div className="p-2 rounded bg-white border border-slate-200">
+                          <div className="text-slate-500">Online Only Total</div>
+                          <div className="font-semibold text-blue-800">₹{splitOrderResult.total_online_only_inr}</div>
+                        </div>
+                        <div className="p-2 rounded bg-white border border-slate-200">
+                          <div className="text-slate-500">Split-Order Total</div>
+                          <div className="font-semibold text-violet-800">₹{splitOrderResult.total_split_order_inr}</div>
+                        </div>
+                        <div className="p-2 rounded bg-white border border-slate-200">
+                          <div className="text-slate-500">Savings vs Best</div>
+                          <div className="font-semibold text-emerald-800">
+                            ₹{Math.max(splitOrderResult.total_savings_vs_local_only_inr, splitOrderResult.total_savings_vs_online_only_inr)}
+                          </div>
+                        </div>
+                      </div>
+                      <div className="space-y-2">
+                        {splitOrderResult.items.map((item, idx) => (
+                          <div key={idx} className="border border-slate-200 rounded-lg p-3 space-y-2 bg-white">
+                            <div className="font-medium text-sm">
+                              {item.salt_composition} ({item.dosage_strength}) — Total Units: {item.total_required_units}
+                            </div>
+                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+                              <div className="p-2 rounded bg-emerald-50 border border-emerald-200">
+                                <div className="font-semibold text-emerald-900">Local Bridge ({item.best_local_platform})</div>
+                                <div>Packs: {item.local_packs} × {item.local_bridge_units / item.local_packs} units = {item.local_bridge_units} units</div>
+                                <div className="font-mono mt-1">₹{item.local_total_inr}</div>
+                              </div>
+                              <div className="p-2 rounded bg-blue-50 border border-blue-200">
+                                <div className="font-semibold text-blue-900">Online ({item.best_online_platform})</div>
+                                <div>Packs: {item.online_packs} × {item.online_units / item.online_packs} units = {item.online_units} units</div>
+                                <div className="font-mono mt-1">₹{item.online_total_inr}</div>
+                              </div>
+                            </div>
+                            <div className="text-xs text-slate-600 flex flex-wrap gap-4">
+                              <span>Combined: <strong>₹{item.combined_total_inr}</strong></span>
+                              <span>vs Local: <strong className={item.savings_vs_local_only_inr > 0 ? "text-emerald-700" : "text-red-700"}>₹{item.savings_vs_local_only_inr > 0 ? "+" : ""}{item.savings_vs_local_only_inr}</strong></span>
+                              <span>vs Online: <strong className={item.savings_vs_online_only_inr > 0 ? "text-emerald-700" : "text-red-700"}>₹{item.savings_vs_online_only_inr > 0 ? "+" : ""}{item.savings_vs_online_only_inr}</strong></span>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                </div>
               </div>
             )}
           </section>
 
           <aside className="bg-white p-6 rounded-xl border border-slate-200 shadow-sm space-y-3">
-            <h2 className="text-lg font-semibold">Today&apos;s Queue ({clinicId})</h2>
+            <div className="flex items-center justify-between gap-2">
+              <h2 className="text-lg font-semibold">Today&apos;s Queue ({clinicId})</h2>
+              <span className="text-xs font-mono text-slate-500">{queue.length} total</span>
+            </div>
+            {queue.length > 0 && (
+              <div className="space-y-2">
+                <input
+                  type="text"
+                  value={queueFilter}
+                  onChange={(e) => setQueueFilter(e.target.value)}
+                  placeholder="Filter by UHID, name, or status..."
+                  className="w-full border border-slate-300 px-3 py-1.5 rounded-lg text-xs"
+                />
+                <label className="flex items-center gap-2 text-xs text-slate-600 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={latestPerUhid}
+                    onChange={(e) => setLatestPerUhid(e.target.checked)}
+                    className="rounded border-slate-300"
+                  />
+                  <span>Show latest visit per UHID (uncheck for all visits)</span>
+                </label>
+              </div>
+            )}
             {queue.length === 0 ? (
               <p className="text-sm text-slate-500">No visits recorded yet for today.</p>
-            ) : (
-              <ul className="space-y-2">
-                {queue.map((item) => {
-                  const selected = item.visit_id === selectedVisitId;
-                  return (
-                    <li key={item.visit_id}>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setSelectedVisitId(item.visit_id);
-                          if (item.prescription_id) {
-                            void handleLoadPrescriptionPriceComparison(item.prescription_id);
-                          }
-                        }}
-                        className={`w-full text-left p-3 rounded-lg border transition ${
-                          selected
-                            ? "border-blue-600 bg-blue-50"
-                            : "border-slate-200 hover:bg-slate-50"
-                        }`}
-                      >
-                        <div className="flex items-center justify-between text-sm font-semibold">
-                          <span>{item.patient_name}</span>
-                          <span className="font-mono text-xs">
-                            {item.token_number ? `Token #${item.token_number}` : "No Token"}
-                          </span>
-                        </div>
-                        <div className="text-xs text-slate-600 mt-1">
-                          {item.uhid} • <span className="font-mono">{item.status}</span>
-                        </div>
-                      </button>
-                    </li>
-                  );
-                })}
-              </ul>
-            )}
+            ) : (() => {
+              const q = queueFilter.trim().toLowerCase();
+              const countsByUhid = new Map<string, number>();
+              for (const row of queue) {
+                countsByUhid.set(row.uhid, (countsByUhid.get(row.uhid) ?? 0) + 1);
+              }
+              let displayQueue = queue;
+              if (latestPerUhid) {
+                const seen = new Set<string>();
+                const deduped: QueueItem[] = [];
+                for (let i = queue.length - 1; i >= 0; i -= 1) {
+                  const row = queue[i];
+                  if (!seen.has(row.uhid)) {
+                    seen.add(row.uhid);
+                    deduped.push(row);
+                  }
+                }
+                displayQueue = deduped.reverse();
+              }
+              if (q) {
+                displayQueue = displayQueue.filter(
+                  (row) =>
+                    row.uhid.toLowerCase().includes(q) ||
+                    row.patient_name.toLowerCase().includes(q) ||
+                    row.status.toLowerCase().includes(q) ||
+                    (row.receipt_number ?? "").toLowerCase().includes(q)
+                );
+              }
+              if (displayQueue.length === 0) {
+                return <p className="text-sm text-slate-500">No matching visits in queue.</p>;
+              }
+              return (
+                <ul className="space-y-2">
+                  {displayQueue.map((item) => {
+                    const selected = item.visit_id === selectedVisitId;
+                    const visitCount = countsByUhid.get(item.uhid) ?? 1;
+                    return (
+                      <li key={item.visit_id}>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setSelectedVisitId(item.visit_id);
+                            if (item.prescription_id) {
+                              void handleLoadPrescriptionPriceComparison(item.prescription_id);
+                            }
+                            if (item.mobile_number) {
+                              setLookupMobile(item.mobile_number);
+                            }
+                          }}
+                          className={`w-full text-left p-3 rounded-lg border transition ${
+                            selected
+                              ? "border-blue-600 bg-blue-50"
+                              : "border-slate-200 hover:bg-slate-50"
+                          }`}
+                        >
+                          <div className="flex items-center justify-between text-sm font-semibold">
+                            <span>{item.patient_name}</span>
+                            <span className="font-mono text-xs">
+                              {item.token_number ? `Token #${item.token_number}` : "No Token"}
+                            </span>
+                          </div>
+                          <div className="text-xs text-slate-600 mt-1 flex items-center justify-between gap-2">
+                            <span>
+                              {item.uhid} • <span className="font-mono">{item.status}</span>
+                            </span>
+                            {visitCount > 1 && (
+                              <span className="px-1.5 py-0.5 rounded bg-slate-100 text-slate-700 font-mono text-[11px]">
+                                {visitCount} visits
+                              </span>
+                            )}
+                          </div>
+                        </button>
+                      </li>
+                    );
+                  })}
+                </ul>
+              );
+            })()}
           </aside>
         </div>
       </div>

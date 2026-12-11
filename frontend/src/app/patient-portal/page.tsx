@@ -81,6 +81,35 @@ interface RxBasketComparison {
   items: BasketLine[];
 }
 
+interface SplitOrderItemResult {
+  salt_composition: string;
+  dosage_strength: string;
+  canonical_salt_key: string;
+  total_required_units: number;
+  local_bridge_units: number;
+  online_units: number;
+  local_packs: number;
+  online_packs: number;
+  local_total_inr: number;
+  online_total_inr: number;
+  combined_total_inr: number;
+  best_local_platform: string;
+  best_online_platform: string;
+  savings_vs_local_only_inr: number;
+  savings_vs_online_only_inr: number;
+}
+
+interface SplitOrderResponse {
+  prescription_id: string;
+  recommended_strategy: "SPLIT_ORDER" | "LOCAL_ONLY" | "ONLINE_ONLY";
+  total_local_only_inr: number;
+  total_online_only_inr: number;
+  total_split_order_inr: number;
+  total_savings_vs_local_only_inr: number;
+  total_savings_vs_online_only_inr: number;
+  items: SplitOrderItemResult[];
+}
+
 function normalizeBilingualPayload(raw: RawBilingualPayload): NormalizedBilingualPayload {
   const patientName =
     raw.patient_name ||
@@ -160,6 +189,8 @@ function PatientPortalPage() {
   const [localPharmacyDays, setLocalPharmacyDays] = useState<number>(2);
   const [deliveryEtaDays, setDeliveryEtaDays] = useState<number>(3);
   const [clinicId, setClinicId] = useState<string>("CLINIC-01");
+  const [splitOrder, setSplitOrder] = useState<SplitOrderResponse | null>(null);
+  const [splitOrderLoading, setSplitOrderLoading] = useState<string | null>(null);
   const [liveQueueItem, setLiveQueueItem] = useState<{
     token_number?: number | null;
     status?: string;
@@ -293,6 +324,30 @@ function PatientPortalPage() {
     }
   }
 
+  async function handleLoadSplitOrder(rxId: string) {
+    if (splitOrderLoading === rxId) return;
+    setSplitOrderLoading(rxId);
+    setErrorMsg("");
+    try {
+      const data = await apiFetch<SplitOrderResponse>(
+        `/prescriptions/${encodeURIComponent(rxId)}/split-order?local_bridge_days=${localPharmacyDays}`
+      );
+      setSplitOrder(data);
+      setStatusMsg(`Loaded split-order optimization for ${rxId}`);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : "Failed to load split-order optimization");
+    } finally {
+      setSplitOrderLoading(null);
+    }
+  }
+
+  // Auto re-fetch split-order when localPharmacyDays or confirmedDays change
+  useEffect(() => {
+    if (selectedRxId && splitOrder && !splitOrderLoading) {
+      handleLoadSplitOrder(selectedRxId);
+    }
+  }, [localPharmacyDays, confirmedDays, selectedRxId, splitOrder]);
+
   return (
     <main className="min-h-screen bg-slate-50 text-slate-900 p-6 print:bg-white print:p-0">
       <div className="max-w-5xl mx-auto space-y-6">
@@ -375,18 +430,28 @@ function PatientPortalPage() {
               Recent Prescriptions:
             </span>
             {records.map((r) => (
-              <button
-                key={r.prescription_id}
-                type="button"
-                onClick={() => loadRxDetails(r.prescription_id)}
-                className={`px-3 py-1.5 rounded-lg text-xs font-mono border ${
-                  selectedRxId === r.prescription_id
-                    ? "bg-blue-700 text-white border-blue-700"
-                    : "bg-slate-50 text-slate-800 border-slate-300 hover:bg-slate-100"
-                }`}
-              >
-                {r.prescription_id.slice(0, 8)}... ({r.items.length} items)
-              </button>
+              <div key={r.prescription_id} className="flex items-center gap-1">
+                <button
+                  type="button"
+                  onClick={() => loadRxDetails(r.prescription_id)}
+                  className={`px-3 py-1.5 rounded-lg text-xs font-mono border ${
+                    selectedRxId === r.prescription_id
+                      ? "bg-blue-700 text-white border-blue-700"
+                      : "bg-slate-50 text-slate-800 border-slate-300 hover:bg-slate-100"
+                  }`}
+                >
+                  {r.prescription_id.slice(0, 8)}... ({r.items.length} items)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleLoadSplitOrder(r.prescription_id)}
+                  disabled={splitOrderLoading === r.prescription_id}
+                  className="px-2.5 py-1.5 rounded-lg text-xs font-medium border border-violet-300 bg-violet-50 text-violet-800 hover:bg-violet-100 disabled:opacity-50 disabled:cursor-not-allowed"
+                  title="Optimize Split-Order"
+                >
+                  {splitOrderLoading === r.prescription_id ? "⏳" : "⚡ Split"}
+                </button>
+              </div>
             ))}
           </section>
         )}
@@ -454,15 +519,28 @@ function PatientPortalPage() {
               const baseDays = Math.max(1, confirmedDays);
               const scaleFactor = remainingDays / baseDays;
 
-              const allLocalEst = Number((basketComp.highest_basket_total_inr * scaleFactor).toFixed(2));
-              const allOnlineEst = Number((basketComp.lowest_basket_total_inr * scaleFactor).toFixed(2));
-              const bridgeEst = Number(
-                ((basketComp.highest_basket_total_inr / baseDays) * bridgeDays).toFixed(2)
-              );
-              const onlineSplitEst = Number(
-                ((basketComp.lowest_basket_total_inr / baseDays) * onlineDays).toFixed(2)
-              );
-              const smartSplitTotal = Number((bridgeEst + onlineSplitEst).toFixed(2));
+              // Safe access to basket totals (may be 0/null if items have no catalog match)
+              const lowestTotal = basketComp.lowest_basket_total_inr ?? 0;
+              const highestTotal = basketComp.highest_basket_total_inr ?? 0;
+              const hasValidTotals = lowestTotal > 0 && highestTotal > 0;
+
+              const allLocalEst = hasValidTotals
+                ? Number((highestTotal * scaleFactor).toFixed(2))
+                : null;
+              const allOnlineEst = hasValidTotals
+                ? Number((lowestTotal * scaleFactor).toFixed(2))
+                : null;
+              const bridgeEst = hasValidTotals
+                ? Number(((highestTotal / baseDays) * bridgeDays).toFixed(2))
+                : null;
+              const onlineSplitEst = hasValidTotals
+                ? Number(((lowestTotal / baseDays) * onlineDays).toFixed(2))
+                : null;
+              const smartSplitTotal = hasValidTotals && bridgeEst !== null && onlineSplitEst !== null
+                ? Number((bridgeEst + onlineSplitEst).toFixed(2))
+                : null;
+
+              const fmt = (val: number | null) => (val !== null ? `${basketComp.currency} ${val.toFixed(2)}` : "—");
 
               return (
                 <div className="space-y-2.5 text-sm bg-slate-50 p-3.5 rounded-lg border border-slate-200">
@@ -475,23 +553,21 @@ function PatientPortalPage() {
                     </div>
                     <div className="bg-white p-2.5 rounded border border-slate-200">
                       <div className="text-slate-500">Smart ETA Split ({bridgeDays}d local + {onlineDays}d online)</div>
-                      <div className="font-semibold text-emerald-800">
-                        {basketComp.currency} {smartSplitTotal.toFixed(2)}
-                      </div>
+                      <div className="font-semibold text-emerald-800">{fmt(smartSplitTotal)}</div>
                     </div>
                     <div className="bg-white p-2.5 rounded border border-slate-200">
                       <div className="text-slate-500">All Online ({remainingDays}d) vs All Local ({remainingDays}d)</div>
                       <div className="font-semibold text-blue-900">
-                        {basketComp.currency} {allOnlineEst.toFixed(2)} vs {basketComp.currency} {allLocalEst.toFixed(2)}
+                        {fmt(allOnlineEst)} vs {fmt(allLocalEst)}
                       </div>
                     </div>
                   </div>
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs text-slate-700">
                     <div>
-                      Full Basket Lowest (Base): <strong>{basketComp.currency} {basketComp.lowest_basket_total_inr}</strong>
+                      Full Basket Lowest (Base): <strong>{basketComp.currency} {hasValidTotals ? lowestTotal.toFixed(2) : "—"}</strong>
                     </div>
                     <div>
-                      Full Basket Highest (Base): <strong>{basketComp.currency} {basketComp.highest_basket_total_inr}</strong>
+                      Full Basket Highest (Base): <strong>{basketComp.currency} {hasValidTotals ? highestTotal.toFixed(2) : "—"}</strong>
                     </div>
                   </div>
                 </div>
@@ -508,6 +584,76 @@ function PatientPortalPage() {
                     {line.all_options && line.all_options.length > 0
                       ? `Best: ${basketComp.currency} ${line.all_options[0].estimated_cost_inr} (${line.all_options[0].source_tier})`
                       : "No catalog match"}
+                  </div>
+                </div>
+              ))}
+            </div>
+          </section>
+        )}
+
+        {splitOrder && (
+          <section className="bg-white p-6 rounded-xl border border-violet-200 shadow-sm space-y-4 print:hidden">
+            <div className="flex items-center justify-between gap-2">
+              <span className="font-semibold text-slate-900">
+                Smart Split-Order Optimizer
+              </span>
+              <span className={`px-2 py-0.5 rounded text-xs font-medium ${
+                splitOrder.recommended_strategy === "SPLIT_ORDER" ? "bg-violet-700 text-white" :
+                splitOrder.recommended_strategy === "LOCAL_ONLY" ? "bg-emerald-700 text-white" :
+                "bg-blue-700 text-white"
+              }`}>
+                {splitOrder.recommended_strategy}
+              </span>
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-4 gap-4">
+              <div className="p-4 rounded-lg bg-white border border-slate-200">
+                <div className="text-xs text-slate-500">Local Only Total</div>
+                <div className="text-xl font-bold mt-1 text-slate-900">
+                  ₹{splitOrder.total_local_only_inr}
+                </div>
+              </div>
+              <div className="p-4 rounded-lg bg-white border border-slate-200">
+                <div className="text-xs text-slate-500">Online Only Total</div>
+                <div className="text-xl font-bold mt-1 text-blue-800">
+                  ₹{splitOrder.total_online_only_inr}
+                </div>
+              </div>
+              <div className="p-4 rounded-lg bg-white border border-slate-200">
+                <div className="text-xs text-slate-500">Split-Order Total</div>
+                <div className="text-xl font-bold mt-1 text-violet-800">
+                  ₹{splitOrder.total_split_order_inr}
+                </div>
+              </div>
+              <div className="p-4 rounded-lg bg-emerald-50 border border-emerald-200">
+                <div className="text-xs text-emerald-800">Savings vs Best</div>
+                <div className="text-xl font-bold text-emerald-700 mt-1">
+                  ₹{Math.max(splitOrder.total_savings_vs_local_only_inr, splitOrder.total_savings_vs_online_only_inr)}
+                </div>
+              </div>
+            </div>
+
+            <div className="space-y-3">
+              {splitOrder.items.map((item, idx) => (
+                <div key={idx} className="border border-slate-200 rounded-lg p-4 space-y-3">
+                  <div className="font-semibold text-sm">
+                    {item.salt_composition} ({item.dosage_strength}) — Total Units: {item.total_required_units}
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 text-xs">
+                    <div className="p-3 rounded bg-emerald-50 border border-emerald-200">
+                      <div className="font-semibold text-emerald-900">Local Bridge ({item.best_local_platform})</div>
+                      <div>Packs: {item.local_packs} × {item.local_packs > 0 ? Math.round(item.local_bridge_units / item.local_packs) : 0} units = {item.local_bridge_units} units</div>
+                      <div className="font-mono mt-1 text-slate-900">₹{item.local_total_inr}</div>
+                    </div>
+                    <div className="p-3 rounded bg-blue-50 border border-blue-200">
+                      <div className="font-semibold text-blue-900">Online ({item.best_online_platform})</div>
+                      <div>Packs: {item.online_packs} × {item.online_packs > 0 ? Math.round(item.online_units / item.online_packs) : 0} units = {item.online_units} units</div>
+                      <div className="font-mono mt-1 text-slate-900">₹{item.online_total_inr}</div>
+                    </div>
+                  </div>
+                  <div className="text-xs text-slate-600 flex flex-wrap gap-4">
+                    <span>Combined: <strong>₹{item.combined_total_inr}</strong></span>
+                    <span>vs Local: <strong className={item.savings_vs_local_only_inr > 0 ? "text-emerald-700" : "text-red-700"}>₹{item.savings_vs_local_only_inr > 0 ? "+" : ""}{item.savings_vs_local_only_inr}</strong></span>
+                    <span>vs Online: <strong className={item.savings_vs_online_only_inr > 0 ? "text-emerald-700" : "text-red-700"}>₹{item.savings_vs_online_only_inr > 0 ? "+" : ""}{item.savings_vs_online_only_inr}</strong></span>
                   </div>
                 </div>
               ))}
