@@ -1013,7 +1013,26 @@ export default function HomePage() {
     e.preventDefault();
     clearAlerts();
     try {
-      // Use v3 pharmacy endpoint with mobile_number parameter
+      // Build query parameters from available identifiers
+      // Backend accepts: abha_id, kyc_ref, mobile_number, uhid
+      const params = new URLSearchParams();
+      const abhaKey = pharmAbhaKey.trim();
+      const mobile = lookupMobile.trim();
+
+      if (abhaKey) {
+        // Try as ABHA ID/Address first, also as UHID (backend will try both)
+        params.set("abha_id", abhaKey);
+        params.set("uhid", abhaKey);
+      }
+      if (mobile) {
+        params.set("mobile_number", mobile);
+      }
+
+      if (!params.toString()) {
+        setErrorMsg("Enter at least one identifier (ABHA ID/Address/UHID or Mobile Number)");
+        return;
+      }
+
       const res = await apiFetch<{
         matched_by: string;
         patient_id: string;
@@ -1039,9 +1058,7 @@ export default function HomePage() {
             dispensed_count: number;
           }>;
         }>;
-      }>(
-        `/v3/pharmacy/prescriptions-6m?mobile_number=${encodeURIComponent(lookupMobile)}`
-      );
+      }>(`/v3/pharmacy/prescriptions-6m?${params.toString()}`);
 
       // Transform v3 response to RxRecord format expected by UI
       const transformedRecords: RxRecord[] = res.prescriptions.map((rx) => ({
@@ -1074,7 +1091,8 @@ export default function HomePage() {
       }));
 
       setRxRecords(transformedRecords);
-      setFeedback(transformedRecords.length > 0 ? `Found ${transformedRecords.length} prescription(s) in 6-month window for ${res.patient_name}` : `No 6-month prescriptions found for ${lookupMobile.trim() || "mobile"}`);
+      const searchDesc = abhaKey ? (mobile ? `${abhaKey} + ${mobile}` : abhaKey) : mobile;
+      setFeedback(transformedRecords.length > 0 ? `Found ${transformedRecords.length} prescription(s) in 6-month window for ${res.patient_name}` : `No 6-month prescriptions found for ${searchDesc}`);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : "Lookup failed");
     }
@@ -1861,7 +1879,7 @@ export default function HomePage() {
                   <div className="flex flex-col sm:flex-row gap-2 items-stretch">
                     <input
                       className="flex-1 min-w-0 border bg-white p-2 rounded-lg text-sm"
-                      placeholder="Primary Key: ABHA ID / Address / UHID (optional)"
+                      placeholder="Primary Key: UHID / ABHA ID / ABHA Address (optional)"
                       value={pharmAbhaKey}
                       onChange={(e) => setPharmAbhaKey(e.target.value)}
                     />
@@ -2365,6 +2383,16 @@ export default function HomePage() {
                             }
                             if (item.mobile_number) {
                               setLookupMobile(item.mobile_number);
+                            }
+                            // Auto-trigger 6M Rx lookup for this patient when on Pharmacist tab
+                            if (activeTab === "PHARMACIST") {
+                              // Use UHID as primary key if available (more reliable than mobile)
+                              if (item.uhid) {
+                                setPharmAbhaKey(item.uhid);
+                              }
+                              // Trigger the lookup with the available identifiers
+                              // handlePharmacyLookup will use both pharmAbhaKey and lookupMobile
+                              void handlePharmacyLookup({ preventDefault: () => {} } as React.FormEvent);
                             }
                           }}
                           className={`w-full text-left p-3 rounded-lg border transition ${
