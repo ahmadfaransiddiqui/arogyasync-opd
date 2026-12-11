@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import {
   apiFetch,
@@ -189,6 +189,10 @@ export default function HomePage() {
   const errorRef = React.useRef<HTMLDivElement | null>(null);
   const [bannerFocusTick, setBannerFocusTick] = useState<number>(0);
 
+  // Phase 2: WebSocket for real-time queue updates
+  const [wsConnected, setWsConnected] = useState(false);
+  const wsRef = useRef<WebSocket | null>(null);
+
   useEffect(() => {
     if (!feedback) return;
     feedbackRef.current?.focus({ preventScroll: true });
@@ -314,11 +318,58 @@ export default function HomePage() {
     }
   }, [session, clinicId, selectedVisitId]);
 
+  // Phase 2: WebSocket connection for real-time queue updates
+  const connectQueueWebSocket = useCallback((targetClinic: string, retryCount = 0) => {
+    // Close existing connection before opening a new one
+    if (wsRef.current) {
+      wsRef.current.close();
+      wsRef.current = null;
+    }
+    const wsUrl = (process.env.NEXT_PUBLIC_API_URL || "http://127.0.0.1:8000").replace("http", "ws") + `/ws/queue/${encodeURIComponent(targetClinic)}/staff`;
+    const ws = new WebSocket(wsUrl);
+    wsRef.current = ws;
+
+    ws.onopen = () => {
+      setWsConnected(true);
+      console.log("Staff queue WebSocket connected");
+    };
+
+    ws.onmessage = (event) => {
+      try {
+        const msg = JSON.parse(event.data);
+        if (msg.type === "queue_state" || msg.type === "queue_update") {
+          // Queue state/update received - refresh local queue
+          loadQueue();
+        }
+      } catch (e) {
+        console.error("WS message parse error:", e);
+      }
+    };
+
+    ws.onclose = () => {
+      setWsConnected(false);
+      console.log("Staff queue WebSocket disconnected");
+      // Exponential backoff reconnection: 2s, 4s, 8s, 16s, 30s (max)
+      const delay = Math.min(2000 * Math.pow(2, retryCount), 30000);
+      console.log(`Reconnecting in ${delay}ms (attempt ${retryCount + 1})...`);
+      setTimeout(() => connectQueueWebSocket(targetClinic, retryCount + 1), delay);
+    };
+
+    ws.onerror = (err) => {
+      console.warn("Staff queue WebSocket error:", err);
+    };
+  }, [loadQueue]);
+
   useEffect(() => {
     if (session) {
       loadQueue();
+      // Connect WebSocket for real-time updates
+      connectQueueWebSocket(clinicId);
     }
-  }, [session, loadQueue]);
+    return () => {
+      wsRef.current?.close();
+    };
+  }, [session, loadQueue, clinicId, connectQueueWebSocket]);
 
   async function handleLoginSubmit(e: React.FormEvent) {
     e.preventDefault();
@@ -1110,6 +1161,15 @@ export default function HomePage() {
             <p className="text-sm text-slate-600">
               Signed in as <span className="font-mono font-semibold">{session.username}</span> • Role:{" "}
               <span className="font-mono font-semibold">{session.role}</span>
+              <span
+                className={`ml-3 inline-flex items-center gap-1 text-[10px] font-mono px-1.5 py-0.5 rounded ${
+                  wsConnected
+                    ? "bg-green-100 text-green-700"
+                    : "bg-red-100 text-red-700"
+                }`}
+              >
+                {wsConnected ? "● WS" : "● WS"}
+              </span>
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-3">
@@ -1905,7 +1965,18 @@ export default function HomePage() {
           <aside className="bg-white p-6 rounded-xl border border-slate-200 shadow-sm space-y-3">
             <div className="flex items-center justify-between gap-2">
               <h2 className="text-lg font-semibold">Today&apos;s Queue ({clinicId})</h2>
-              <span className="text-xs font-mono text-slate-500">{queue.length} total</span>
+              <div className="flex items-center gap-2">
+                <span
+                  className={`inline-flex items-center gap-1 text-[10px] font-mono px-1.5 py-0.5 rounded ${
+                    wsConnected
+                      ? "bg-green-100 text-green-700"
+                      : "bg-red-100 text-red-700"
+                  }`}
+                >
+                  {wsConnected ? "● WS" : "● WS"}
+                </span>
+                <span className="text-xs font-mono text-slate-500">{queue.length} total</span>
+              </div>
             </div>
             {queue.length > 0 && (
               <div className="space-y-2">

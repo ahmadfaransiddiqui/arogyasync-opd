@@ -1,13 +1,15 @@
 from sqlalchemy.orm import selectinload
-from app.price_comparator import BasketCompareRequest, compare_basket_prices, SplitOrderRequest, evaluate_six_month_validity
+from app.price_comparator import BasketCompareRequest, compare_basket_prices, SplitOrderRequest, evaluate_six_month_validity, PHARMACY_APIS_AVAILABLE
 import hashlib
 import uuid
+import json
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone, timedelta
-from fastapi import FastAPI, Depends, HTTPException, status
+from typing import Dict, Set, Optional
+from fastapi import FastAPI, Depends, HTTPException, status, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
-from sqlalchemy import select
+from sqlalchemy import select, func
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
@@ -22,6 +24,15 @@ from app.state_machine import (
     record_vitals_and_assign_token,
     evaluate_pharmacy_reorder_eligibility,
 )
+from app.abdm import (
+    ABDMService,
+    MockABDMService,
+    get_abdm_service,
+    ABHACreationRequest,
+    ConsentRequest,
+    HealthRecord,
+)
+from app.rx_copilot import parse_prescription_text, ParsePrescriptionResponse
 
 
 @asynccontextmanager
@@ -39,6 +50,74 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+# =====================================================================
+# WebSocket Connection Manager for Real-Time Updates
+# =====================================================================
+
+class ConnectionManager:
+    """Manages WebSocket connections by clinic and role."""
+
+    def __init__(self):
+        # clinic_id -> { "patient": set[WebSocket], "staff": set[WebSocket] }
+        self.active_connections: Dict[str, Dict[str, Set[WebSocket]]] = {}
+
+    async def connect(self, websocket: WebSocket, clinic_id: str, role: str):
+        await websocket.accept()
+        if clinic_id not in self.active_connections:
+            self.active_connections[clinic_id] = {"patient": set(), "staff": set()}
+        self.active_connections[clinic_id][role].add(websocket)
+
+    def disconnect(self, websocket: WebSocket, clinic_id: str, role: str):
+        if clinic_id in self.active_connections:
+            self.active_connections[clinic_id][role].discard(websocket)
+            if not self.active_connections[clinic_id]["patient"] and not self.active_connections[clinic_id]["staff"]:
+                del self.active_connections[clinic_id]
+
+    async def broadcast_to_clinic(self, clinic_id: str, role: str, message: dict):
+        """Send message to all connections of a specific role in a clinic."""
+        if clinic_id in self.active_connections:
+            disconnected = set()
+            for ws in self.active_connections[clinic_id].get(role, set()):
+                try:
+                    await ws.send_json(message)
+                except Exception:
+                    disconnected.add(ws)
+            for ws in disconnected:
+                self.disconnect(ws, clinic_id, role)
+
+    async def broadcast_to_all_roles(self, clinic_id: str, message: dict):
+        """Send message to all connections in a clinic (both patients and staff)."""
+        await self.broadcast_to_clinic(clinic_id, "patient", message)
+        await self.broadcast_to_clinic(clinic_id, "staff", message)
+
+
+manager = ConnectionManager()
+
+
+async def notify_queue_changed(clinic_id: str, event_type: str, visit_data: dict):
+    """Notify all connected clients of a queue change."""
+    message = {
+        "type": "queue_update",
+        "event": event_type,
+        "clinic_id": clinic_id,
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "data": visit_data,
+    }
+    await manager.broadcast_to_all_roles(clinic_id, message)
+
+
+async def notify_vitals_updated(clinic_id: str, visit_id: str, vitals: dict):
+    """Notify staff of vitals update."""
+    message = {
+        "type": "vitals_update",
+        "clinic_id": clinic_id,
+        "visit_id": visit_id,
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "data": vitals,
+    }
+    await manager.broadcast_to_clinic(clinic_id, "staff", message)
 
 
 def hash_identity_token(raw_token: str | None) -> str | None:
@@ -367,6 +446,18 @@ async def create_receipt_visit(
             receipt_no = await _next_unique_receipt(None)
     else:
         raise HTTPException(status_code=409, detail="Could not allocate a unique receipt number")
+
+    # Notify WebSocket clients of new visit in queue
+    await notify_queue_changed(payload.clinic_id, "visit_created", {
+        "visit_id": str(visit.id),
+        "token_number": visit.token_number,
+        "status": visit.status.value,
+        "receipt_number": visit.receipt_number,
+        "patient_name": patient.full_name,
+        "mobile_number": patient.mobile_number,
+        "uhid": patient.uhid,
+    })
+
     return {"visit_id": str(visit.id), "receipt_number": visit.receipt_number, "status": visit.status.value}
 
 
@@ -383,6 +474,25 @@ async def nursing_vitals_token(
     updated = await record_vitals_and_assign_token(db, visit, payload.model_dump(exclude_none=True))
     await db.commit()
     await db.refresh(updated)
+
+    # Notify WebSocket clients of vitals update and token assignment
+    await notify_queue_changed(updated.clinic_id, "vitals_recorded", {
+        "visit_id": str(updated.id),
+        "token_number": updated.token_number,
+        "status": updated.status.value,
+        "receipt_number": updated.receipt_number,
+    })
+    await notify_vitals_updated(updated.clinic_id, str(updated.id), {
+        "bp_systolic": updated.bp_systolic,
+        "bp_diastolic": updated.bp_diastolic,
+        "pulse_bpm": updated.pulse_bpm,
+        "spo2_percent": updated.spo2_percent,
+        "temp_fahrenheit": updated.temp_fahrenheit,
+        "height_cm": updated.height_cm,
+        "weight_kg": updated.weight_kg,
+        "bmi": updated.bmi,
+    })
+
     return {"visit_id": str(updated.id), "token_number": updated.token_number, "status": updated.status.value}
 
 
@@ -404,6 +514,17 @@ async def workup_intake(
     visit.status = target_status
     await db.commit()
     await db.refresh(visit)
+
+    # Notify WebSocket clients of workup completion / handoff
+    await notify_queue_changed(visit.clinic_id, "workup_completed", {
+        "visit_id": str(visit.id),
+        "token_number": visit.token_number,
+        "status": visit.status.value,
+        "receipt_number": visit.receipt_number,
+        "chief_complaint": visit.chief_complaint,
+        "workup_notes": visit.workup_notes,
+    })
+
     return {"visit_id": str(visit.id), "status": visit.status.value}
 
 
@@ -420,6 +541,15 @@ async def start_consultation(
     visit.status = VisitStatus.IN_CONSULTATION
     await db.commit()
     await db.refresh(visit)
+
+    # Notify WebSocket clients of consultation start
+    await notify_queue_changed(visit.clinic_id, "consultation_started", {
+        "visit_id": str(visit.id),
+        "token_number": visit.token_number,
+        "status": visit.status.value,
+        "receipt_number": visit.receipt_number,
+    })
+
     return {"visit_id": str(visit.id), "status": visit.status.value}
 
 
@@ -548,6 +678,18 @@ async def sign_prescription(
             for i in rx.items
         ],
     )
+
+    # Notify WebSocket clients of prescription signed
+    await notify_queue_changed(visit.clinic_id, "prescription_signed", {
+        "visit_id": str(visit.id),
+        "prescription_id": str(rx.id),
+        "token_number": visit.token_number,
+        "status": visit.status.value,
+        "receipt_number": visit.receipt_number,
+        "diagnosis_text": rx.diagnosis_text,
+        "items_count": len(rx.items),
+    })
+
     return {
         "prescription_id": str(rx.id),
         "valid_until": rx.valid_until.isoformat(),
@@ -703,6 +845,18 @@ async def pharmacy_dispense_item(
     visit = (await db.execute(select(OPDVisit).where(OPDVisit.id == rx.visit_id))).scalar_one()
     visit.status = VisitStatus.DISPENSED
     await db.commit()
+
+    # Notify WebSocket clients of dispense completion
+    await notify_queue_changed(visit.clinic_id, "dispensed", {
+        "visit_id": str(visit.id),
+        "prescription_id": str(rx.id),
+        "token_number": visit.token_number,
+        "status": visit.status.value,
+        "receipt_number": visit.receipt_number,
+        "item_id": str(item.id),
+        "dispensed_count": item.dispensed_count,
+    })
+
     return {"item_id": str(item.id), "dispensed_count": item.dispensed_count, "visit_status": visit.status.value}
 
 
@@ -882,6 +1036,23 @@ async def pharmacy_basket_compare(
     return compare_basket_prices(payload)
 
 
+@app.post("/pharmacy/basket-compare-async")
+async def pharmacy_basket_compare_async(
+    payload: BasketCompareRequest,
+    use_real_apis: bool = True,
+    _: StaffActor = Depends(
+        require_roles(StaffRole.PHARMACIST, StaffRole.MAIN_DOC, StaffRole.WORKUP_DOC, StaffRole.RECEPTION)
+    ),
+):
+    """
+    Async basket comparison using real pharmacy APIs when available.
+    Falls back to mock data if APIs are not configured or fail.
+    """
+    from app.price_comparator import compare_basket_prices_async
+
+    return await compare_basket_prices_async(payload, use_real_apis=use_real_apis)
+
+
 @app.get("/prescriptions/{prescription_id}/basket-compare")
 async def compare_saved_prescription_basket(
     prescription_id: uuid.UUID,
@@ -915,6 +1086,46 @@ async def compare_saved_prescription_basket(
     return {"prescription_id": str(rx.id), **comparison}
 
 
+@app.get("/prescriptions/{prescription_id}/basket-compare-async")
+async def compare_saved_prescription_basket_async(
+    prescription_id: uuid.UUID,
+    use_real_apis: bool = True,
+    pincode: str | None = None,
+    db: AsyncSession = Depends(get_db),
+    _: StaffActor = Depends(
+        require_roles(StaffRole.PHARMACIST, StaffRole.MAIN_DOC, StaffRole.WORKUP_DOC, StaffRole.RECEPTION)
+    ),
+):
+    """
+    Async basket comparison for saved prescription using real pharmacy APIs when available.
+    """
+    from app.price_comparator import BasketCompareRequest, BasketQueryItem, compare_basket_prices_async
+
+    rx = (await db.execute(select(Prescription).where(Prescription.id == prescription_id))).scalar_one_or_none()
+    if rx is None:
+        raise HTTPException(status_code=404, detail="Prescription not found")
+
+    items = (
+        await db.execute(select(PrescriptionItem).where(PrescriptionItem.prescription_id == rx.id))
+    ).scalars().all()
+
+    if not items:
+        raise HTTPException(status_code=400, detail="Prescription has no medication items")
+
+    query_items = [
+        BasketQueryItem(
+            salt_composition=it.salt_composition,
+            dosage_strength=it.dosage_strength,
+            quantity_units=max(1, it.duration_days),
+            prescribed_days=it.duration_days,
+            frequency_en=it.frequency_en,
+        )
+        for it in items
+    ]
+    comparison = await compare_basket_prices_async(BasketCompareRequest(items=query_items, pincode=pincode), use_real_apis=use_real_apis)
+    return {"prescription_id": str(rx.id), **comparison}
+
+
 @app.post("/pharmacy/basket-split-order")
 async def pharmacy_basket_split_order(
     payload: SplitOrderRequest,
@@ -925,6 +1136,543 @@ async def pharmacy_basket_split_order(
     from app.price_comparator import compare_split_order_prices
 
     return compare_split_order_prices(payload)
+
+
+@app.post("/pharmacy/basket-split-order-async")
+async def pharmacy_basket_split_order_async(
+    payload: SplitOrderRequest,
+    use_real_apis: bool = True,
+    pincode: str | None = None,
+    _: StaffActor = Depends(
+        require_roles(StaffRole.PHARMACIST, StaffRole.MAIN_DOC, StaffRole.WORKUP_DOC, StaffRole.RECEPTION)
+    ),
+):
+    """
+    Async split-order optimization using real pharmacy APIs when available.
+    """
+    from app.price_comparator import calculate_smart_split_order_async, RxLineInput
+
+    # Convert SplitOrderRequest items to RxLineInput
+    rx_items = []
+    for item in payload.items:
+        rx_items.append(RxLineInput(
+            salt_composition=item.salt_composition,
+            brand_name=item.salt_composition,  # Use salt as brand for now
+            dosage_strength=item.dosage_strength,
+            frequency_en=item.frequency_en,
+            duration_days=item.prescribed_days or item.quantity_units,
+            schedule_class="OTC",
+            confirmed_days=item.confirmed_days or payload.confirmed_days,
+        ))
+
+    result = await calculate_smart_split_order_async(
+        items=rx_items,
+        issued_at=datetime.now(timezone.utc),  # Use current time for validity check
+        local_bridge_days=payload.local_bridge_days,
+        pincode=pincode,
+        use_real_apis=use_real_apis,
+    )
+
+    return {
+        "items": [
+            {
+                "salt_composition": r.salt_composition,
+                "dosage_strength": r.dosage_strength,
+                "canonical_salt_key": r.canonical_salt_key,
+                "total_required_units": r.total_required_units,
+                "local_bridge_units": r.local_bridge_units,
+                "online_units": r.online_units,
+                "local_packs": r.local_packs,
+                "online_packs": r.online_packs,
+                "local_total_inr": r.local_total_inr,
+                "online_total_inr": r.online_total_inr,
+                "combined_total_inr": r.combined_total_inr,
+                "best_local_platform": r.best_local_platform,
+                "best_online_platform": r.best_online_platform,
+                "savings_vs_local_only_inr": r.savings_vs_local_only,
+                "savings_vs_online_only_inr": r.savings_vs_online_only,
+            }
+            for r in result.items
+        ],
+        "total_local_only_inr": result.total_local_only_inr,
+        "total_online_only_inr": result.total_online_only_inr,
+        "total_split_order_inr": result.total_split_order_inr,
+        "total_savings_vs_local_only_inr": result.total_savings_vs_local_only,
+        "total_savings_vs_online_only_inr": result.total_savings_vs_online_only,
+        "recommended_strategy": result.recommended_strategy,
+        "data_source": "real_api" if PHARMACY_APIS_AVAILABLE and use_real_apis else "mock",
+    }
+
+
+@app.get("/pharmacy/api-status")
+async def pharmacy_api_status(
+    _: StaffActor = Depends(
+        require_roles(StaffRole.PHARMACIST, StaffRole.MAIN_DOC, StaffRole.WORKUP_DOC, StaffRole.RECEPTION, StaffRole.ADMIN)
+    ),
+):
+    """Check which pharmacy APIs are configured and available."""
+    from app.price_comparator import PHARMACY_APIS_AVAILABLE
+    from app.pharmacy_apis import get_pharmacy_config
+
+    if not PHARMACY_APIS_AVAILABLE:
+        return {
+            "pharmacy_apis_available": False,
+            "configured": {},
+            "message": "Pharmacy API module not loaded",
+        }
+
+    config = get_pharmacy_config()
+    return {
+        "pharmacy_apis_available": True,
+        "configured": config,
+        "any_configured": any(config.values()),
+    }
+
+
+# =====================================================================
+# Phase 4: ABDM/ABHA Integration Endpoints
+# =====================================================================
+
+@app.get("/abdm/status")
+async def abdm_status(
+    _: StaffActor = Depends(
+        require_roles(StaffRole.ADMIN, StaffRole.MAIN_DOC, StaffRole.PHARMACIST)
+    ),
+):
+    """Check ABDM/ABHA integration status and configuration."""
+    from app.abdm import get_abdm_config
+    config = get_abdm_config()
+    return {
+        "abdm_configured": bool(config.client_id and config.client_secret),
+        "sandbox_mode": config.sandbox,
+        "gateway_url": config.gateway_base_url,
+        "health_id_url": config.health_id_base_url,
+        "consent_url": config.consent_base_url,
+        "locker_url": config.health_locker_base_url,
+        "features": {
+            "abha_creation": True,
+            "abha_linking": True,
+            "consent_management": True,
+            "health_locker": True,
+            "gateway_exchange": True,
+            "fhir_bundles": True,
+        },
+    }
+
+
+@app.post("/abdm/abha/create")
+async def create_abha(
+    payload: ABHACreationRequest,
+    _: StaffActor = Depends(
+        require_roles(StaffRole.RECEPTION, StaffRole.ADMIN, StaffRole.MAIN_DOC)
+    ),
+):
+    """Create a new ABHA (Health ID) for a patient."""
+    service = get_abdm_service()
+    async with service as svc:
+        abha_profile = await svc.abha.create_health_id(payload)
+    return {"abha_profile": abha_profile.model_dump()}
+
+
+@app.post("/abdm/abha/link")
+async def link_abha_to_patient(
+    patient_id: uuid.UUID,
+    abha_number: str,
+    abha_address: str | None = None,
+    _: StaffActor = Depends(
+        require_roles(StaffRole.RECEPTION, StaffRole.ADMIN, StaffRole.MAIN_DOC)
+    ),
+):
+    """Link ABHA to an existing patient record."""
+    service = get_abdm_service()
+    async with service as svc:
+        result = await svc.abha.link_abha_to_patient(patient_id, abha_number, abha_address)
+    return result
+
+
+@app.get("/abdm/abha/verify/{abha_number}")
+async def verify_abha(
+    abha_number: str,
+    otp: str | None = None,
+    _: StaffActor = Depends(
+        require_roles(StaffRole.RECEPTION, StaffRole.ADMIN, StaffRole.MAIN_DOC, StaffRole.NURSE)
+    ),
+):
+    """Verify ABHA ownership."""
+    service = get_abdm_service()
+    async with service as svc:
+        result = await svc.abha.verify_abha(abha_number, otp)
+    return result
+
+
+@app.get("/abdm/abha/profile/{abha_number}")
+async def get_abha_profile(
+    abha_number: str,
+    _: StaffActor = Depends(
+        require_roles(StaffRole.RECEPTION, StaffRole.ADMIN, StaffRole.MAIN_DOC, StaffRole.NURSE, StaffRole.PHARMACIST)
+    ),
+):
+    """Get ABHA profile by health ID number."""
+    service = get_abdm_service()
+    async with service as svc:
+        profile = await svc.abha.get_abha_profile(abha_number)
+    if not profile:
+        raise HTTPException(status_code=404, detail="ABHA profile not found")
+    return {"abha_profile": profile.model_dump()}
+
+
+@app.post("/abdm/consent/request")
+async def request_consent(
+    payload: ConsentRequest,
+    _: StaffActor = Depends(
+        require_roles(StaffRole.MAIN_DOC, StaffRole.ADMIN, StaffRole.PHARMACIST)
+    ),
+):
+    """Request consent from patient for health data sharing."""
+    service = get_abdm_service()
+    async with service as svc:
+        artefact = await svc.consent.request_consent(payload)
+    return {"consent_artefact": artefact.model_dump()}
+
+
+@app.post("/abdm/consent/grant/{consent_id}")
+async def grant_consent(
+    consent_id: str,
+    patient_signature: str,
+    _: StaffActor = Depends(
+        require_roles(StaffRole.MAIN_DOC, StaffRole.ADMIN, StaffRole.PHARMACIST)
+    ),
+):
+    """Grant consent (patient approval)."""
+    service = get_abdm_service()
+    async with service as svc:
+        artefact = await svc.consent.grant_consent(consent_id, patient_signature)
+    return {"consent_artefact": artefact.model_dump()}
+
+
+@app.post("/abdm/consent/revoke/{consent_id}")
+async def revoke_consent(
+    consent_id: str,
+    _: StaffActor = Depends(
+        require_roles(StaffRole.MAIN_DOC, StaffRole.ADMIN, StaffRole.PHARMACIST)
+    ),
+):
+    """Revoke consent."""
+    service = get_abdm_service()
+    async with service as svc:
+        artefact = await svc.consent.revoke_consent(consent_id)
+    return {"consent_artefact": artefact.model_dump()}
+
+
+@app.get("/abdm/consent/status/{consent_id}")
+async def get_consent_status(
+    consent_id: str,
+    _: StaffActor = Depends(
+        require_roles(StaffRole.MAIN_DOC, StaffRole.ADMIN, StaffRole.PHARMACIST, StaffRole.NURSE)
+    ),
+):
+    """Get consent artefact status."""
+    service = get_abdm_service()
+    async with service as svc:
+        artefact = await svc.consent.get_consent_status(consent_id)
+    if not artefact:
+        raise HTTPException(status_code=404, detail="Consent not found")
+    return {"consent_artefact": artefact.model_dump()}
+
+
+@app.get("/abdm/consent/patient/{patient_id}")
+async def list_patient_consents(
+    patient_id: str,
+    _: StaffActor = Depends(
+        require_roles(StaffRole.MAIN_DOC, StaffRole.ADMIN, StaffRole.PHARMACIST, StaffRole.NURSE)
+    ),
+):
+    """List all consents for a patient."""
+    service = get_abdm_service()
+    async with service as svc:
+        consents = await svc.consent.list_patient_consents(patient_id)
+    return {"consents": [c.model_dump() for c in consents]}
+
+
+@app.post("/abdm/locker/upload")
+async def upload_health_record(
+    payload: HealthRecord,
+    _: StaffActor = Depends(
+        require_roles(StaffRole.MAIN_DOC, StaffRole.ADMIN, StaffRole.PHARMACIST)
+    ),
+):
+    """Upload health record to patient's health locker."""
+    service = get_abdm_service()
+    async with service as svc:
+        result = await svc.locker.upload_record(payload)
+    return result
+
+
+@app.get("/abdm/locker/record/{record_id}")
+async def get_health_record(
+    record_id: str,
+    patient_id: str,
+    _: StaffActor = Depends(
+        require_roles(StaffRole.MAIN_DOC, StaffRole.ADMIN, StaffRole.PHARMACIST, StaffRole.NURSE)
+    ),
+):
+    """Get health record from locker."""
+    service = get_abdm_service()
+    async with service as svc:
+        record = await svc.locker.get_record(record_id, patient_id)
+    if not record:
+        raise HTTPException(status_code=404, detail="Record not found")
+    return {"record": record.model_dump()}
+
+
+@app.get("/abdm/locker/patient/{patient_id}")
+async def list_patient_records(
+    patient_id: str,
+    record_type: str | None = None,
+    limit: int = 50,
+    offset: int = 0,
+    _: StaffActor = Depends(
+        require_roles(StaffRole.MAIN_DOC, StaffRole.ADMIN, StaffRole.PHARMACIST, StaffRole.NURSE)
+    ),
+):
+    """List health records for a patient."""
+    service = get_abdm_service()
+    async with service as svc:
+        records = await svc.locker.list_patient_records(patient_id, record_type, limit, offset)
+    return {"records": [r.model_dump() for r in records]}
+
+
+@app.post("/abdm/locker/share/{record_id}")
+async def share_health_record(
+    record_id: str,
+    patient_id: str,
+    hiu_id: str,
+    consent_id: str,
+    _: StaffActor = Depends(
+        require_roles(StaffRole.MAIN_DOC, StaffRole.ADMIN, StaffRole.PHARMACIST)
+    ),
+):
+    """Share health record with HIU via consent."""
+    service = get_abdm_service()
+    async with service as svc:
+        result = await svc.locker.share_record(record_id, patient_id, hiu_id, consent_id)
+    return result
+
+
+@app.post("/abdm/gateway/search")
+async def gateway_search_records(
+    abha_number: str,
+    hip_id: str,
+    consent_id: str,
+    _: StaffActor = Depends(
+        require_roles(StaffRole.MAIN_DOC, StaffRole.ADMIN, StaffRole.PHARMACIST)
+    ),
+):
+    """Search for patient records across HIPS via Gateway."""
+    service = get_abdm_service()
+    async with service as svc:
+        records = await svc.gateway.search_patient_records(abha_number, hip_id, consent_id)
+    return {"records": records}
+
+
+@app.post("/abdm/gateway/transfer")
+async def gateway_transfer_records(
+    hip_id: str,
+    hiu_id: str,
+    consent_id: str,
+    record_ids: list[str],
+    _: StaffActor = Depends(
+        require_roles(StaffRole.MAIN_DOC, StaffRole.ADMIN, StaffRole.PHARMACIST)
+    ),
+):
+    """Transfer records from HIP to HIU via Gateway."""
+    service = get_abdm_service()
+    async with service as svc:
+        result = await svc.gateway.transfer_records(hip_id, hiu_id, consent_id, record_ids)
+    return result
+
+
+@app.post("/abdm/prescription/push-to-locker/{prescription_id}")
+async def push_prescription_to_locker(
+    prescription_id: uuid.UUID,
+    db: AsyncSession = Depends(get_db),
+    _: StaffActor = Depends(
+        require_roles(StaffRole.MAIN_DOC, StaffRole.ADMIN)
+    ),
+):
+    """
+    Push signed prescription to patient's health locker as FHIR bundle.
+    """
+    # Get prescription with related data
+    rx = (await db.execute(
+        select(Prescription)
+        .options(selectinload(Prescription.items))
+        .where(Prescription.id == prescription_id)
+    )).scalar_one_or_none()
+    if rx is None:
+        raise HTTPException(status_code=404, detail="Prescription not found")
+
+    # Get patient and visit
+    visit = (await db.execute(select(OPDVisit).where(OPDVisit.id == rx.visit_id))).scalar_one_or_none()
+    patient = (await db.execute(select(Patient).where(Patient.id == rx.patient_id))).scalar_one_or_none()
+    doctor = (await db.execute(select(StaffAccount).where(StaffAccount.id == rx.doctor_id))).scalar_one_or_none()
+
+    if not patient or not patient.abha_number:
+        raise HTTPException(status_code=400, detail="Patient does not have ABHA linked")
+
+    # Prepare prescription data
+    prescription_data = {
+        "prescription_id": str(rx.id),
+        "patient": {
+            "id": str(patient.id),
+            "full_name": patient.full_name,
+            "gender": patient.gender,
+            "dob": patient.dob.isoformat() if patient.dob else None,
+            "mobile_number": patient.mobile_number,
+            "uhid": patient.uhid,
+            "abha_number": patient.abha_number,
+        },
+        "doctor": {
+            "id": str(doctor.id) if doctor else "unknown",
+            "full_name": doctor.full_name if doctor else "Unknown Doctor",
+            "username": doctor.username if doctor else "unknown",
+        },
+        "visit": {
+            "id": str(visit.id) if visit else "unknown",
+            "clinic_id": visit.clinic_id if visit else "unknown",
+            "visit_date": visit.visit_date.isoformat() if visit else datetime.now(timezone.utc).isoformat(),
+        },
+        "diagnosis": {
+            "icd10": rx.diagnosis_icd10,
+            "text": rx.diagnosis_text,
+        },
+        "items": [
+            {
+                "salt_composition": it.salt_composition,
+                "dosage_strength": it.dosage_strength,
+                "frequency_en": it.frequency_en,
+                "duration_days": it.duration_days,
+                "snomed_code": "",  # Would be populated from terminology service
+            }
+            for it in rx.items
+        ],
+        "clinic_id": visit.clinic_id if visit else "CLINIC-01",
+    }
+
+    # Push to locker
+    service = get_abdm_service()
+    async with service as svc:
+        result = await svc.push_prescription_to_locker(prescription_data, patient.abha_number)
+
+    return result
+
+
+@app.get("/abdm/prescription/fhir-bundle/{prescription_id}")
+async def get_prescription_fhir_bundle(
+    prescription_id: uuid.UUID,
+    db: AsyncSession = Depends(get_db),
+    _: StaffActor = Depends(
+        require_roles(StaffRole.MAIN_DOC, StaffRole.ADMIN, StaffRole.PHARMACIST, StaffRole.NURSE)
+    ),
+):
+    """Get FHIR R4 Bundle for a signed prescription."""
+    # Get prescription with related data
+    rx = (await db.execute(
+        select(Prescription)
+        .options(selectinload(Prescription.items))
+        .where(Prescription.id == prescription_id)
+    )).scalar_one_or_none()
+    if rx is None:
+        raise HTTPException(status_code=404, detail="Prescription not found")
+
+    # Get patient and visit
+    visit = (await db.execute(select(OPDVisit).where(OPDVisit.id == rx.visit_id))).scalar_one_or_none()
+    patient = (await db.execute(select(Patient).where(Patient.id == rx.patient_id))).scalar_one_or_none()
+    doctor = (await db.execute(select(StaffAccount).where(StaffAccount.id == rx.doctor_id))).scalar_one_or_none()
+
+    # Prepare prescription data
+    prescription_data = {
+        "prescription_id": str(rx.id),
+        "patient": {
+            "id": str(patient.id) if patient else "unknown",
+            "full_name": patient.full_name if patient else "Unknown",
+            "gender": patient.gender if patient else "unknown",
+            "dob": patient.dob.isoformat() if patient and patient.dob else None,
+            "mobile_number": patient.mobile_number if patient else "",
+            "uhid": patient.uhid if patient else "",
+            "abha_number": patient.abha_number if patient else "",
+        },
+        "doctor": {
+            "id": str(doctor.id) if doctor else "unknown",
+            "full_name": doctor.full_name if doctor else "Unknown Doctor",
+            "username": doctor.username if doctor else "unknown",
+        },
+        "visit": {
+            "id": str(visit.id) if visit else "unknown",
+            "clinic_id": visit.clinic_id if visit else "unknown",
+            "visit_date": visit.visit_date.isoformat() if visit else datetime.now(timezone.utc).isoformat(),
+        },
+        "diagnosis": {
+            "icd10": rx.diagnosis_icd10,
+            "text": rx.diagnosis_text,
+        },
+        "items": [
+            {
+                "salt_composition": it.salt_composition,
+                "dosage_strength": it.dosage_strength,
+                "frequency_en": it.frequency_en,
+                "duration_days": it.duration_days,
+                "snomed_code": "",
+            }
+            for it in rx.items
+        ],
+        "clinic_id": visit.clinic_id if visit else "CLINIC-01",
+    }
+
+    service = get_abdm_service()
+    async with service as svc:
+        bundle = await svc.create_prescription_fhir_bundle(prescription_data)
+
+    return bundle
+
+
+@app.post("/abdm/patient/onboard")
+async def onboard_patient_with_abha(
+    name: str,
+    gender: str,
+    mobile: str,
+    year_of_birth: int | None = None,
+    aadhaar: str | None = None,
+    _: StaffActor = Depends(
+        require_roles(StaffRole.RECEPTION, StaffRole.ADMIN, StaffRole.MAIN_DOC)
+    ),
+):
+    """
+    Complete patient onboarding with ABHA creation and linking.
+    Returns patient data ready for database insertion.
+    """
+    service = get_abdm_service()
+    async with service as svc:
+        result = await svc.onboard_patient_with_abha(name, gender, mobile, year_of_birth, aadhaar)
+    return result
+
+
+@app.get("/abdm/validate-abha/{abha_number}")
+async def validate_abha_number(
+    abha_number: str,
+    _: StaffActor = Depends(
+        require_roles(StaffRole.RECEPTION, StaffRole.ADMIN, StaffRole.MAIN_DOC, StaffRole.NURSE)
+    ),
+):
+    """Validate ABHA number using Luhn algorithm."""
+    service = get_abdm_service()
+    # Use the ABHA manager directly for validation
+    valid = service.abha.validate_abha_number(abha_number)
+    return {
+        "abha_number": abha_number,
+        "valid": valid,
+        "message": "Valid ABHA number" if valid else "Invalid ABHA number (failed Luhn check)",
+    }
 
 
 @app.get("/prescriptions/{prescription_id}/split-order")
@@ -961,6 +1709,86 @@ async def compare_saved_prescription_split_order(
     ]
     comparison = compare_split_order_prices(SplitOrderRequest(items=query_items, local_bridge_days=local_bridge_days))
     return {"prescription_id": str(rx.id), **comparison}
+
+
+@app.get("/prescriptions/{prescription_id}/split-order-async")
+async def compare_saved_prescription_split_order_async(
+    prescription_id: uuid.UUID,
+    local_bridge_days: int = 2,
+    use_real_apis: bool = True,
+    pincode: str | None = None,
+    db: AsyncSession = Depends(get_db),
+    _: StaffActor = Depends(
+        require_roles(StaffRole.PHARMACIST, StaffRole.MAIN_DOC, StaffRole.WORKUP_DOC, StaffRole.RECEPTION)
+    ),
+):
+    """
+    Async split-order optimization for saved prescription using real pharmacy APIs when available.
+    """
+    from app.price_comparator import SplitOrderRequest, BasketQueryItem, calculate_smart_split_order_async, RxLineInput
+    from datetime import timezone
+
+    rx = (await db.execute(select(Prescription).where(Prescription.id == prescription_id))).scalar_one_or_none()
+    if rx is None:
+        raise HTTPException(status_code=404, detail="Prescription not found")
+
+    items = (
+        await db.execute(select(PrescriptionItem).where(PrescriptionItem.prescription_id == rx.id))
+    ).scalars().all()
+
+    if not items:
+        raise HTTPException(status_code=400, detail="Prescription has no medication items")
+
+    # Convert to RxLineInput for async split-order
+    rx_items = []
+    for it in items:
+        rx_items.append(RxLineInput(
+            salt_composition=it.salt_composition,
+            brand_name=it.brand_name,
+            dosage_strength=it.dosage_strength,
+            frequency_en=it.frequency_en,
+            duration_days=it.duration_days,
+            schedule_class=it.schedule_class,
+            confirmed_days=None,  # Use prescribed days
+        ))
+
+    result = await calculate_smart_split_order_async(
+        items=rx_items,
+        issued_at=rx.signed_at,
+        local_bridge_days=local_bridge_days,
+        pincode=pincode,
+        use_real_apis=use_real_apis,
+    )
+
+    return {
+        "prescription_id": str(rx.id),
+        "items": [
+            {
+                "salt_composition": r.salt_composition,
+                "dosage_strength": r.dosage_strength,
+                "canonical_salt_key": r.canonical_salt_key,
+                "total_required_units": r.total_required_units,
+                "local_bridge_units": r.local_bridge_units,
+                "online_units": r.online_units,
+                "local_packs": r.local_packs,
+                "online_packs": r.online_packs,
+                "local_total_inr": r.local_total_inr,
+                "online_total_inr": r.online_total_inr,
+                "combined_total_inr": r.combined_total_inr,
+                "best_local_platform": r.best_local_platform,
+                "best_online_platform": r.best_online_platform,
+                "savings_vs_local_only_inr": r.savings_vs_local_only,
+                "savings_vs_online_only_inr": r.savings_vs_online_only,
+            }
+            for r in result.items
+        ],
+        "total_local_only_inr": result.total_local_only_inr,
+        "total_online_only_inr": result.total_online_only_inr,
+        "total_split_order_inr": result.total_split_order_inr,
+        "total_savings_vs_local_only_inr": result.total_savings_vs_local_only,
+        "total_savings_vs_online_only_inr": result.total_savings_vs_online_only,
+        "recommended_strategy": result.recommended_strategy,
+    }
 
 
 from pydantic import BaseModel as _BaseModel
@@ -1165,6 +1993,369 @@ async def v3_patient_history(
     }
 
 
+@app.get("/v3/patients/{patient_id}/history-full")
+async def v3_patient_history_full(
+    patient_id: uuid.UUID,
+    db: AsyncSession = Depends(get_db),
+):
+    """Full patient history: ALL visits, ALL receipts, ALL prescriptions (no 6-month limit)."""
+    patient = (
+        await db.execute(select(Patient).where(Patient.id == patient_id))
+    ).scalar_one_or_none()
+    if patient is None:
+        raise HTTPException(status_code=404, detail="Patient not found")
+
+    visits = (
+        await db.execute(
+            select(OPDVisit)
+            .where(OPDVisit.patient_id == patient.id)
+            .order_by(OPDVisit.created_at.desc())
+        )
+    ).scalars().all()
+
+    visit_records: list[dict] = []
+    for v in visits:
+        rx = (
+            await db.execute(
+                select(Prescription).where(Prescription.visit_id == v.id)
+            )
+        ).scalar_one_or_none()
+        rx_payload = None
+        if rx is not None:
+            items = (
+                await db.execute(
+                    select(PrescriptionItem).where(PrescriptionItem.prescription_id == rx.id)
+                )
+            ).scalars().all()
+            _, within_6m = evaluate_six_month_validity(rx.signed_at)
+            rx_payload = {
+                "prescription_id": str(rx.id),
+                "diagnosis_icd10": rx.diagnosis_icd10,
+                "diagnosis_text": rx.diagnosis_text,
+                "signed_at": rx.signed_at.isoformat(),
+                "valid_until": rx.valid_until.isoformat(),
+                "is_within_6m": within_6m,
+                "items": [
+                    {
+                        "id": str(it.id),
+                        "brand_name": it.brand_name,
+                        "salt_composition": it.salt_composition,
+                        "dosage_strength": it.dosage_strength,
+                        "frequency_en": it.frequency_en,
+                        "frequency_hi": it.frequency_hi,
+                        "duration_days": it.duration_days,
+                        "schedule_class": it.schedule_class,
+                    }
+                    for it in items
+                ],
+            }
+
+        visit_records.append({
+            "visit_id": str(v.id),
+            "clinic_id": v.clinic_id,
+            "visit_date": v.visit_date.isoformat(),
+            "receipt_number": v.receipt_number,
+            "fee_amount_inr": v.fee_amount_inr,
+            "token_number": v.token_number,
+            "status": v.status.value,
+            "vitals": {
+                "bp_systolic": v.bp_systolic,
+                "bp_diastolic": v.bp_diastolic,
+                "pulse_bpm": v.pulse_bpm,
+                "spo2_percent": v.spo2_percent,
+                "temp_fahrenheit": v.temp_fahrenheit,
+                "weight_kg": v.weight_kg,
+                "height_cm": v.height_cm,
+                "bmi": v.bmi,
+            },
+            "workup": {
+                "chief_complaint": v.chief_complaint,
+                "workup_notes": v.workup_notes,
+                "known_allergies": v.known_allergies,
+            },
+            "prescription": rx_payload,
+            "created_at": v.created_at.isoformat(),
+        })
+
+    return {
+        "patient": {
+            "patient_id": str(patient.id),
+            "uhid": patient.uhid,
+            "full_name": patient.full_name,
+            "mobile_number": patient.mobile_number,
+            "gender": patient.gender,
+            "has_abha": bool(patient.abha_number or patient.abha_address),
+            "has_kyc_hash": bool(patient.identity_token_hash),
+        },
+        "total_visits": len(visit_records),
+        "visits": visit_records,
+    }
+
+
+@app.get("/v3/patients/{patient_id}/receipts")
+async def v3_patient_receipts(
+    patient_id: uuid.UUID,
+    limit: int = 50,
+    offset: int = 0,
+    db: AsyncSession = Depends(get_db),
+):
+    """Paginated receipt list for a patient."""
+    patient = (
+        await db.execute(select(Patient).where(Patient.id == patient_id))
+    ).scalar_one_or_none()
+    if patient is None:
+        raise HTTPException(status_code=404, detail="Patient not found")
+
+    visits = (
+        await db.execute(
+            select(OPDVisit)
+            .where(OPDVisit.patient_id == patient.id)
+            .order_by(OPDVisit.created_at.desc())
+            .limit(limit)
+            .offset(offset)
+        )
+    ).scalars().all()
+
+    receipts = [
+        {
+            "visit_id": str(v.id),
+            "clinic_id": v.clinic_id,
+            "visit_date": v.visit_date.isoformat(),
+            "receipt_number": v.receipt_number,
+            "fee_amount_inr": v.fee_amount_inr,
+            "status": v.status.value,
+            "created_at": v.created_at.isoformat(),
+        }
+        for v in visits
+    ]
+
+    total_count = (
+        await db.execute(
+            select(func.count()).select_from(OPDVisit).where(OPDVisit.patient_id == patient.id)
+        )
+    ).scalar_one()
+
+    return {
+        "patient_id": str(patient.id),
+        "patient_name": patient.full_name,
+        "total_receipts": total_count,
+        "limit": limit,
+        "offset": offset,
+        "receipts": receipts,
+    }
+
+
+@app.post("/v3/patients/{patient_id}/export-pdfs")
+async def v3_patient_export_pdfs(
+    patient_id: uuid.UUID,
+    visit_ids: list[uuid.UUID] | None = None,
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Batch PDF export for patient visits.
+    Returns a ZIP file containing visit summary PDFs.
+    """
+    import io
+    import zipfile
+    from fastapi.responses import StreamingResponse
+
+    patient = (
+        await db.execute(select(Patient).where(Patient.id == patient_id))
+    ).scalar_one_or_none()
+    if patient is None:
+        raise HTTPException(status_code=404, detail="Patient not found")
+
+    # Build query for visits
+    query = select(OPDVisit).where(OPDVisit.patient_id == patient.id)
+    if visit_ids:
+        query = query.where(OPDVisit.id.in_(visit_ids))
+    query = query.order_by(OPDVisit.created_at.desc())
+
+    visits = (await db.execute(query)).scalars().all()
+
+    if not visits:
+        raise HTTPException(status_code=404, detail="No visits found for export")
+
+    # Generate PDF for each visit
+    zip_buffer = io.BytesIO()
+    with zipfile.ZipFile(zip_buffer, "w", zipfile.ZIP_DEFLATED) as zip_file:
+        for visit in visits:
+            # Fetch prescription if exists
+            rx = (
+                await db.execute(
+                    select(Prescription).where(Prescription.visit_id == visit.id)
+                )
+            ).scalar_one_or_none()
+
+            rx_items = []
+            rx_diagnosis = ""
+            rx_signed_at = ""
+            if rx:
+                items = (
+                    await db.execute(
+                        select(PrescriptionItem).where(PrescriptionItem.prescription_id == rx.id)
+                    )
+                ).scalars().all()
+                rx_items = [
+                    {
+                        "salt_composition": it.salt_composition,
+                        "brand_name": it.brand_name,
+                        "dosage_strength": it.dosage_strength,
+                        "frequency_en": it.frequency_en,
+                        "frequency_hi": it.frequency_hi,
+                        "duration_days": it.duration_days,
+                        "schedule_class": it.schedule_class,
+                    }
+                    for it in items
+                ]
+                rx_diagnosis = rx.diagnosis_text
+                rx_signed_at = rx.signed_at.isoformat()
+
+            # Generate HTML for PDF
+            html = generate_visit_summary_html(
+                patient=patient,
+                visit=visit,
+                rx_items=rx_items,
+                rx_diagnosis=rx_diagnosis,
+                rx_signed_at=rx_signed_at,
+            )
+
+            # Convert HTML to PDF using weasyprint or similar
+            # For now, store HTML in zip (can be converted to PDF client-side or via service)
+            filename = f"visit_{visit.visit_date}_{visit.receipt_number}.html"
+            zip_file.writestr(filename, html)
+
+    zip_buffer.seek(0)
+    return StreamingResponse(
+        io.BytesIO(zip_buffer.getvalue()),
+        media_type="application/zip",
+        headers={"Content-Disposition": f'attachment; filename="patient_{patient.uhid}_visits.zip"'},
+    )
+
+
+def generate_visit_summary_html(
+    patient: Patient,
+    visit: OPDVisit,
+    rx_items: list[dict],
+    rx_diagnosis: str,
+    rx_signed_at: str,
+) -> str:
+    """Generate HTML for a visit summary (can be printed to PDF)."""
+    vitals = {
+        "bp_systolic": visit.bp_systolic,
+        "bp_diastolic": visit.bp_diastolic,
+        "pulse_bpm": visit.pulse_bpm,
+        "spo2_percent": visit.spo2_percent,
+        "temp_fahrenheit": visit.temp_fahrenheit,
+        "weight_kg": visit.weight_kg,
+        "height_cm": visit.height_cm,
+        "bmi": visit.bmi,
+    }
+
+    rx_html = ""
+    if rx_items:
+        rows = "".join(
+            f"<tr><td>{it['brand_name']} ({it['salt_composition']})</td>"
+            f"<td>{it['dosage_strength']}</td>"
+            f"<td>{it['frequency_en']} / {it['frequency_hi']}</td>"
+            f"<td>{it['duration_days']} days</td>"
+            f"<td>{it['schedule_class']}</td></tr>"
+            for it in rx_items
+        )
+        rx_html = f"""
+        <h3>Prescription (Signed: {rx_signed_at})</h3>
+        <p><strong>Diagnosis:</strong> {rx_diagnosis}</p>
+        <table border="1" cellpadding="5" cellspacing="0" style="border-collapse: collapse; width: 100%; font-size: 12px;">
+            <thead style="background: #f1f5f9;">
+                <tr><th>Medicine</th><th>Strength</th><th>Frequency (EN/HI)</th><th>Duration</th><th>Schedule</th></tr>
+            </thead>
+            <tbody>{rows}</tbody>
+        </table>
+        """
+
+    html = f"""
+    <!DOCTYPE html>
+    <html>
+    <head>
+        <meta charset="utf-8">
+        <title>Visit Summary - {visit.receipt_number}</title>
+        <style>
+            body {{ font-family: system-ui, -apple-system, sans-serif; margin: 24px; color: #1e293b; line-height: 1.5; }}
+            .header {{ border-bottom: 2px solid #334155; padding-bottom: 16px; margin-bottom: 24px; }}
+            .clinic {{ font-size: 18px; font-weight: 700; color: #0f172a; margin: 0; }}
+            .subtitle {{ font-size: 12px; color: #64748b; margin: 4px 0 0; }}
+            .section {{ margin-bottom: 20px; }}
+            .section-title {{ font-size: 13px; font-weight: 600; color: #334155; text-transform: uppercase; letter-spacing: 0.5px; margin-bottom: 8px; border-bottom: 1px solid #e2e8f0; padding-bottom: 4px; }}
+            .row {{ display: flex; gap: 24px; margin-bottom: 8px; flex-wrap: wrap; }}
+            .field {{ flex: 1; min-width: 180px; }}
+            .label {{ font-size: 10px; color: #94a3b8; text-transform: uppercase; letter-spacing: 0.5px; }}
+            .value {{ font-size: 13px; font-weight: 500; }}
+            .vitals-grid {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 12px; }}
+            .vital-item {{ background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 6px; padding: 8px 12px; }}
+            .vital-label {{ font-size: 10px; color: #94a3b8; text-transform: uppercase; }}
+            .vital-value {{ font-size: 14px; font-weight: 600; color: #0f172a; }}
+            @media print {{ body {{ margin: 0; }} .no-print {{ display: none !important; }} }}
+        </style>
+    </head>
+    <body>
+        <div class="header">
+            <h1 class="clinic">ArogyaSync OPD — Visit Summary</h1>
+            <p class="subtitle">Receipt: {visit.receipt_number} | Token: {visit.token_number or "N/A"} | Status: {visit.status.value} | Date: {visit.visit_date}</p>
+        </div>
+        <div class="section">
+            <div class="section-title">Patient Details</div>
+            <div class="row">
+                <div class="field"><div class="label">Name</div><div class="value">{patient.full_name}</div></div>
+                <div class="field"><div class="label">UHID</div><div class="value">{patient.uhid}</div></div>
+                <div class="field"><div class="label">Mobile</div><div class="value">{patient.mobile_number}</div></div>
+                <div class="field"><div class="label">Gender</div><div class="value">{patient.gender}</div></div>
+            </div>
+        </div>
+        <div class="section">
+            <div class="section-title">Visit Info</div>
+            <div class="row">
+                <div class="field"><div class="label">Clinic</div><div class="value">{visit.clinic_id}</div></div>
+                <div class="field"><div class="label">Visit Date</div><div class="value">{visit.visit_date}</div></div>
+                <div class="field"><div class="label">Receipt</div><div class="value">{visit.receipt_number}</div></div>
+                <div class="field"><div class="label">Fee</div><div class="value">₹{visit.fee_amount_inr:.2f}</div></div>
+            </div>
+        </div>
+        <div class="section">
+            <div class="section-title">Clinical Notes</div>
+            <div class="field" style="background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 6px; padding: 12px; font-size: 12px;">
+                <div class="label">Chief Complaint</div>
+                <div class="value" style="margin-top: 4px; font-weight: 400;">{visit.chief_complaint or "—"}</div>
+            </div>
+            <div class="field" style="background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 6px; padding: 12px; font-size: 12px; margin-top: 8px;">
+                <div class="label">Known Allergies</div>
+                <div class="value" style="margin-top: 4px; font-weight: 400;">{visit.known_allergies or "None"}</div>
+            </div>
+        </div>
+        <div class="section">
+            <div class="section-title">Vitals</div>
+            <div class="vitals-grid">
+                <div class="vital-item"><div class="vital-label">BP Systolic</div><div class="vital-value">{vitals['bp_systolic'] or "—"} mmHg</div></div>
+                <div class="vital-item"><div class="vital-label">BP Diastolic</div><div class="vital-value">{vitals['bp_diastolic'] or "—"} mmHg</div></div>
+                <div class="vital-item"><div class="vital-label">Pulse</div><div class="vital-value">{vitals['pulse_bpm'] or "—"} bpm</div></div>
+                <div class="vital-item"><div class="vital-label">SpO₂</div><div class="vital-value">{vitals['spo2_percent'] or "—"}%</div></div>
+                <div class="vital-item"><div class="vital-label">Temperature</div><div class="vital-value">{vitals['temp_fahrenheit'] or "—"} °F</div></div>
+                <div class="vital-item"><div class="vital-label">Weight</div><div class="vital-value">{vitals['weight_kg'] or "—"} kg</div></div>
+                <div class="vital-item"><div class="vital-label">Height</div><div class="vital-value">{vitals['height_cm'] or "—"} cm</div></div>
+                <div class="vital-item"><div class="vital-label">BMI</div><div class="vital-value">{vitals['bmi'] or "—"}</div></div>
+            </div>
+        </div>
+        {rx_html}
+        <div class="section no-print" style="margin-top: 32px; padding-top: 16px; border-top: 1px dashed #cbd5e1; font-size: 11px; color: #94a3b8; text-align: center;">
+            Generated by ArogyaSync OPD — {datetime.now().strftime("%Y-%m-%d %H:%M:%S")}
+        </div>
+    </body>
+    </html>
+    """
+    return html
+
+
+from sqlalchemy import func
+
 @app.get("/v3/pharmacy/prescriptions-6m")
 async def v3_pharmacy_prescriptions_6m(
     abha_id: str | None = None,
@@ -1334,3 +2525,166 @@ async def v3_reorder_prescription(
             "quotes": [q.__dict__ for q in price_summary["quotes"]],
         },
     }
+
+
+# =====================================================================
+# Phase 5: AI Intelligence — Prescription Parsing
+# =====================================================================
+
+
+class ParsePrescriptionRequest(BaseModel):
+    raw_text: str = Field(..., min_length=1, description="Raw prescription text to parse")
+    language: str = Field(default="en", description="Language: 'en', 'hi', or 'auto'")
+
+
+@app.post("/v3/ai/parse-prescription", response_model=ParsePrescriptionResponse)
+async def parse_prescription_endpoint(
+    payload: ParsePrescriptionRequest,
+    _: StaffActor = Depends(
+        require_roles(StaffRole.MAIN_DOC, StaffRole.WORKUP_DOC, StaffRole.PHARMACIST, StaffRole.ADMIN)
+    ),
+):
+    """
+    Parse raw prescription text into structured medicine items using AI.
+
+    Uses LLM (OpenAI/Gemini/NVIDIA) when API keys are configured,
+    falls back to deterministic regex/clinical dictionary when offline.
+
+    Requires role: MAIN_DOC, WORKUP_DOC, PHARMACIST, or ADMIN
+    """
+    return await parse_prescription_text(payload.raw_text, payload.language)
+
+
+# =====================================================================
+# WebSocket Endpoints for Real-Time Updates
+# =====================================================================
+
+@app.websocket("/ws/queue/{clinic_id}/patient")
+async def websocket_patient_queue(websocket: WebSocket, clinic_id: str):
+    """Patient-facing WebSocket for live queue position updates."""
+    await manager.connect(websocket, clinic_id, "patient")
+    try:
+        # Send initial queue state
+        from app.db import AsyncSessionLocal
+        async with AsyncSessionLocal() as db:
+            from app.models import OPDVisit
+            from sqlalchemy import select
+            visits = (await db.execute(
+                select(OPDVisit)
+                .where(OPDVisit.clinic_id == clinic_id, OPDVisit.visit_date == datetime.now(timezone.utc).date())
+                .order_by(OPDVisit.token_number.asc().nulls_last())
+            )).scalars().all()
+            queue_data = [
+                {
+                    "visit_id": str(v.id),
+                    "token_number": v.token_number,
+                    "status": v.status.value,
+                    "receipt_number": v.receipt_number,
+                    "patient_name": (await db.execute(
+                        select(Patient.full_name).where(Patient.id == v.patient_id)
+                    )).scalar_one_or_none() or "Unknown",
+                }
+                for v in visits
+            ]
+            await websocket.send_json({
+                "type": "queue_state",
+                "clinic_id": clinic_id,
+                "data": queue_data,
+            })
+        # Keep connection alive
+        while True:
+            await websocket.receive_text()  # Ping/pong or client messages
+    except WebSocketDisconnect:
+        manager.disconnect(websocket, clinic_id, "patient")
+    except Exception:
+        manager.disconnect(websocket, clinic_id, "patient")
+
+
+@app.websocket("/ws/queue/{clinic_id}/staff")
+async def websocket_staff_queue(websocket: WebSocket, clinic_id: str):
+    """Staff-facing WebSocket for live queue management updates."""
+    await manager.connect(websocket, clinic_id, "staff")
+    try:
+        # Send initial queue state with full details
+        from app.db import AsyncSessionLocal
+        async with AsyncSessionLocal() as db:
+            from app.models import OPDVisit, Patient
+            from sqlalchemy import select, join
+            stmt = (
+                select(OPDVisit, Patient.full_name, Patient.mobile_number, Patient.uhid)
+                .join(Patient, OPDVisit.patient_id == Patient.id)
+                .where(OPDVisit.clinic_id == clinic_id, OPDVisit.visit_date == datetime.now(timezone.utc).date())
+                .order_by(OPDVisit.token_number.asc().nulls_last())
+            )
+            result = await db.execute(stmt)
+            queue_data = [
+                {
+                    "visit_id": str(v.id),
+                    "token_number": v.token_number,
+                    "status": v.status.value,
+                    "receipt_number": v.receipt_number,
+                    "patient_name": name,
+                    "mobile_number": mobile,
+                    "uhid": uhid,
+                    "vitals": {
+                        "bp_systolic": v.bp_systolic,
+                        "bp_diastolic": v.bp_diastolic,
+                        "pulse_bpm": v.pulse_bpm,
+                        "spo2_percent": v.spo2_percent,
+                        "height_cm": v.height_cm,
+                        "weight_kg": v.weight_kg,
+                        "bmi": v.bmi,
+                    },
+                    "chief_complaint": v.chief_complaint,
+                    "created_at": v.created_at.isoformat(),
+                }
+                for v, name, mobile, uhid in result
+            ]
+            await websocket.send_json({
+                "type": "queue_state",
+                "clinic_id": clinic_id,
+                "data": queue_data,
+            })
+        # Keep connection alive
+        while True:
+            await websocket.receive_text()
+    except WebSocketDisconnect:
+        manager.disconnect(websocket, clinic_id, "staff")
+    except Exception:
+        manager.disconnect(websocket, clinic_id, "staff")
+
+
+@app.websocket("/ws/vitals/{clinic_id}/{visit_id}")
+async def websocket_vitals_trend(websocket: WebSocket, clinic_id: str, visit_id: uuid.UUID):
+    """WebSocket for real-time vitals trend updates for a specific visit."""
+    await manager.connect(websocket, clinic_id, "staff")
+    try:
+        # Send initial vitals
+        from app.db import AsyncSessionLocal
+        async with AsyncSessionLocal() as db:
+            from app.models import OPDVisit
+            from sqlalchemy import select
+            visit = (await db.execute(
+                select(OPDVisit).where(OPDVisit.id == visit_id)
+            )).scalar_one_or_none()
+            if visit:
+                await websocket.send_json({
+                    "type": "vitals_state",
+                    "visit_id": str(visit_id),
+                    "data": {
+                        "bp_systolic": visit.bp_systolic,
+                        "bp_diastolic": visit.bp_diastolic,
+                        "pulse_bpm": visit.pulse_bpm,
+                        "spo2_percent": visit.spo2_percent,
+                        "temp_fahrenheit": visit.temp_fahrenheit,
+                        "height_cm": visit.height_cm,
+                        "weight_kg": visit.weight_kg,
+                        "bmi": visit.bmi,
+                    },
+                })
+        while True:
+            await websocket.receive_text()
+    except WebSocketDisconnect:
+        manager.disconnect(websocket, clinic_id, "staff")
+    except Exception:
+        manager.disconnect(websocket, clinic_id, "staff")

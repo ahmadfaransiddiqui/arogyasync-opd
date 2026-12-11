@@ -1,8 +1,8 @@
 "use client";
 
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useState, useRef, useCallback } from "react";
 import Link from "next/link";
-import { apiFetch } from "@/lib/api";
+import { apiFetch, getStoredSession } from "@/lib/api";
 
 interface RxItemSummary {
   id: string;
@@ -198,6 +198,113 @@ function PatientPortalPage() {
     clinic_id?: string;
   } | null>(null);
 
+  // Phase 1: Full History & Receipts
+  const [patientId, setPatientId] = useState<string>("");
+  const [fullHistory, setFullHistory] = useState<{
+    patient: { patient_id: string; uhid: string; full_name: string; mobile_number: string; gender: string; has_abha: boolean; has_kyc_hash: boolean };
+    total_visits: number;
+    visits: Array<{
+      visit_id: string;
+      clinic_id: string;
+      visit_date: string;
+      receipt_number: string;
+      fee_amount_inr: number;
+      token_number: number | null;
+      status: string;
+      vitals: Record<string, any>;
+      workup: Record<string, any>;
+      prescription: any;
+      created_at: string;
+    }>;
+  } | null>(null);
+  const [receipts, setReceipts] = useState<{
+    patient_id: string;
+    patient_name: string;
+    total_receipts: number;
+    limit: number;
+    offset: number;
+    receipts: Array<{
+      visit_id: string;
+      clinic_id: string;
+      visit_date: string;
+      receipt_number: string;
+      fee_amount_inr: number;
+      status: string;
+      created_at: string;
+    }>;
+  } | null>(null);
+  const [historyLoading, setHistoryLoading] = useState(false);
+  const [receiptsLoading, setReceiptsLoading] = useState(false);
+  const [exportLoading, setExportLoading] = useState(false);
+
+  // Phase 2: WebSocket for real-time queue updates
+  const [wsConnected, setWsConnected] = useState(false);
+  const [queuePosition, setQueuePosition] = useState<number | null>(null);
+  const [queueTotal, setQueueTotal] = useState(0);
+  const wsRef = useRef<WebSocket | null>(null);
+
+  const connectQueueWebSocket = useCallback((clinicId: string, retryCount = 0) => {
+    // Close existing connection before opening a new one
+    if (wsRef.current) {
+      wsRef.current.close();
+      wsRef.current = null;
+    }
+    const wsUrl = (process.env.NEXT_PUBLIC_API_URL || "http://127.0.0.1:8000").replace("http", "ws") + `/ws/queue/${encodeURIComponent(clinicId)}/patient`;
+    const ws = new WebSocket(wsUrl);
+    wsRef.current = ws;
+
+    ws.onopen = () => {
+      setWsConnected(true);
+      console.log("Patient queue WebSocket connected");
+    };
+
+    ws.onmessage = (event) => {
+      try {
+        const msg = JSON.parse(event.data);
+        if (msg.type === "queue_state") {
+          // Initial queue state - find our position
+          const patientMobile = mobile.trim();
+          const ourVisit = msg.data.find((v: any) =>
+            v.mobile_number === patientMobile || v.patient_name?.toLowerCase().includes(patientMobile)
+          );
+          if (ourVisit) {
+            const idx = msg.data.findIndex((v: any) => v.visit_id === ourVisit.visit_id);
+            setQueuePosition(idx >= 0 ? idx + 1 : null);
+          }
+          setQueueTotal(msg.data.length);
+        } else if (msg.type === "queue_update") {
+          // Queue update - refresh position
+          refreshLiveQueue(clinicId, mobile);
+        }
+      } catch (e) {
+        console.error("WS message parse error:", e);
+      }
+    };
+
+    ws.onclose = () => {
+      setWsConnected(false);
+      console.log("Patient queue WebSocket disconnected");
+      // Exponential backoff reconnection: 2s, 4s, 8s, 16s, 30s (max)
+      const delay = Math.min(2000 * Math.pow(2, retryCount), 30000);
+      console.log(`Reconnecting in ${delay}ms (attempt ${retryCount + 1})...`);
+      setTimeout(() => connectQueueWebSocket(clinicId, retryCount + 1), delay);
+    };
+
+    ws.onerror = (err) => {
+      console.warn("Patient queue WebSocket error:", err);
+    };
+  }, [mobile]);
+
+  // Auto-connect when clinicId and mobile are available
+  useEffect(() => {
+    if (clinicId && mobile.trim()) {
+      connectQueueWebSocket(clinicId);
+    }
+    return () => {
+      wsRef.current?.close();
+    };
+  }, [clinicId, mobile, connectQueueWebSocket]);
+
   async function refreshLiveQueue(targetClinic: string, targetMobile: string) {
     try {
       const qData = await apiFetch<{
@@ -263,6 +370,21 @@ function PatientPortalPage() {
       if (kycRef.trim()) params.set("kyc_ref", kycRef.trim());
       if (mobile.trim()) params.set("mobile_number", mobile.trim());
       const qs = params.toString();
+
+      // First, get patient ID via lookup
+      let patientIdFromLookup = "";
+      try {
+        const lookupData = await apiFetch<{
+          matched_by: string;
+          patient: { patient_id: string; uhid: string; full_name: string; mobile_number: string; gender: string; has_abha: boolean; has_kyc_hash: boolean };
+        }>(qs ? `/v3/patients/lookup?${qs}` : `/v3/patients/lookup?mobile_number=${encodeURIComponent(mobile.trim())}`);
+        patientIdFromLookup = lookupData.patient.patient_id;
+        setPatientId(patientIdFromLookup);
+      } catch {
+        // If lookup fails, we'll still try to get prescriptions
+      }
+
+      // Then get 6M prescriptions
       const data = await apiFetch<{ prescriptions: RxRecord[]; matched_by?: string }>(
         qs
           ? `/v3/pharmacy/prescriptions-6m?${qs}`
@@ -347,6 +469,121 @@ function PatientPortalPage() {
       handleLoadSplitOrder(selectedRxId);
     }
   }, [localPharmacyDays, confirmedDays, selectedRxId, splitOrder]);
+
+  // Phase 1: Fetch full patient history (all visits, no 6M limit)
+  async function handleLoadFullHistory(patientIdParam: string) {
+    if (historyLoading) return;
+    setHistoryLoading(true);
+    setErrorMsg("");
+    try {
+      const data = await apiFetch<{
+        patient: { patient_id: string; uhid: string; full_name: string; mobile_number: string; gender: string; has_abha: boolean; has_kyc_hash: boolean };
+        total_visits: number;
+        visits: Array<{
+          visit_id: string;
+          clinic_id: string;
+          visit_date: string;
+          receipt_number: string;
+          fee_amount_inr: number;
+          token_number: number | null;
+          status: string;
+          vitals: Record<string, any>;
+          workup: Record<string, any>;
+          prescription: any;
+          created_at: string;
+        }>;
+      }>(`/v3/patients/${encodeURIComponent(patientIdParam)}/history-full`);
+      setFullHistory(data);
+      setPatientId(data.patient.patient_id);
+      setStatusMsg(`Loaded full history: ${data.total_visits} visit(s)`);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : "Failed to load full history");
+    } finally {
+      setHistoryLoading(false);
+    }
+  }
+
+  // Phase 1: Fetch paginated receipts
+  async function handleLoadReceipts(patientIdParam: string, offset = 0, limit = 50) {
+    if (receiptsLoading) return;
+    setReceiptsLoading(true);
+    setErrorMsg("");
+    try {
+      const data = await apiFetch<{
+        patient_id: string;
+        patient_name: string;
+        total_receipts: number;
+        limit: number;
+        offset: number;
+        receipts: Array<{
+          visit_id: string;
+          clinic_id: string;
+          visit_date: string;
+          receipt_number: string;
+          fee_amount_inr: number;
+          status: string;
+          created_at: string;
+        }>;
+      }>(`/v3/patients/${encodeURIComponent(patientIdParam)}/receipts?offset=${offset}&limit=${limit}`);
+      setReceipts(data);
+      setPatientId(data.patient_id);
+      setStatusMsg(`Loaded ${data.receipts.length} of ${data.total_receipts} receipts`);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : "Failed to load receipts");
+    } finally {
+      setReceiptsLoading(false);
+    }
+  }
+
+  // Phase 1: Export all visit PDFs as ZIP
+  async function handleExportAllPdfs(patientIdParam: string) {
+    if (exportLoading) return;
+    setExportLoading(true);
+    setErrorMsg("");
+    const API_BASE = process.env.NEXT_PUBLIC_API_URL || "http://127.0.0.1:8000";
+    try {
+      const session = getStoredSession();
+      if (!session?.access_token) {
+        throw new Error("Authentication required. Please sign in first.");
+      }
+      const response = await fetch(`${API_BASE}/v3/patients/${encodeURIComponent(patientIdParam)}/export-pdfs`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${session.access_token}`,
+        },
+        body: JSON.stringify({ visit_ids: fullHistory?.visits.map((v) => v.visit_id) || [] }),
+      });
+      if (!response.ok) {
+        const err = await response.json().catch(() => ({}));
+        throw new Error(err.detail || "Export failed");
+      }
+      const blob = await response.blob();
+      const url = window.URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `patient_${receipts?.patient_name || "visits"}_history.zip`;
+      document.body.appendChild(a);
+      a.click();
+      window.URL.revokeObjectURL(url);
+      document.body.removeChild(a);
+      setStatusMsg("Downloaded all visit summaries as ZIP");
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : "Failed to export PDFs");
+    } finally {
+      setExportLoading(false);
+    }
+  }
+
+  // Auto-load full history and receipts when patientId is set (after lookup)
+  useEffect(() => {
+    if (patientId && !fullHistory) {
+      handleLoadFullHistory(patientId);
+    }
+    if (patientId && !receipts) {
+      handleLoadReceipts(patientId);
+    }
+  }, [patientId]);
 
   return (
     <main className="min-h-screen bg-slate-50 text-slate-900 p-6 print:bg-white print:p-0">
@@ -660,6 +897,194 @@ function PatientPortalPage() {
             </div>
           </section>
         )}
+
+        {/* Phase 1: Full Patient History */}
+        {fullHistory && (
+          <section className="bg-white p-6 rounded-xl border border-slate-200 shadow-sm space-y-4 print:hidden">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h2 className="text-lg font-bold">Complete Visit History ({fullHistory.total_visits} visits)</h2>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => handleExportAllPdfs(patientId)}
+                  disabled={exportLoading}
+                  className="px-3 py-1.5 rounded-lg bg-emerald-700 text-white text-xs font-medium hover:bg-emerald-800 disabled:opacity-50"
+                >
+                  {exportLoading ? "⏳ Exporting..." : "📦 Download All as ZIP"}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleLoadReceipts(patientId, 0, 50)}
+                  disabled={receiptsLoading}
+                  className="px-3 py-1.5 rounded-lg border border-slate-300 bg-slate-50 text-slate-800 text-xs font-medium hover:bg-slate-100 disabled:opacity-50"
+                >
+                  {receiptsLoading ? "⏳" : "📋 Receipts"}
+                </button>
+              </div>
+            </div>
+            <div className="space-y-3 max-h-96 overflow-y-auto">
+              {fullHistory.visits.map((visit, idx) => (
+                <div key={idx} className="border border-slate-200 rounded-lg p-4 space-y-3">
+                  <div className="flex flex-wrap justify-between gap-2 items-center">
+                    <div className="flex items-center gap-2">
+                      <span className="font-mono text-xs bg-slate-100 px-2 py-0.5 rounded">
+                        {visit.visit_date.split("T")[0]}
+                      </span>
+                      <span className="font-semibold text-sm">Visit #{idx + 1}</span>
+                      <span className="font-mono text-xs text-slate-500">{visit.visit_id.slice(0, 8)}...</span>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <span className={`px-2 py-0.5 rounded text-xs font-medium ${
+                        visit.status === "RX_SIGNED" ? "bg-emerald-100 text-emerald-800" :
+                        visit.status === "DISPENSED" ? "bg-blue-100 text-blue-800" :
+                        visit.status === "VITALS_RECORDED" ? "bg-amber-100 text-amber-800" :
+                        visit.status === "WORKUP_IN_PROGRESS" ? "bg-violet-100 text-violet-800" :
+                        visit.status === "READY_FOR_DOCTOR" ? "bg-indigo-100 text-indigo-800" :
+                        visit.status === "IN_CONSULTATION" ? "bg-red-100 text-red-800" :
+                        "bg-slate-100 text-slate-800"
+                      }`}>
+                        {visit.status}
+                      </span>
+                      <span className="text-xs text-slate-500">Receipt: {visit.receipt_number}</span>
+                      <span className="text-xs text-slate-500">₹{visit.fee_amount_inr.toFixed(2)}</span>
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs text-slate-700">
+                    <div className="bg-slate-50 p-2 rounded border border-slate-100">
+                      <div className="text-slate-500">Vitals</div>
+                      <div className="font-mono">
+                        {visit.vitals.bp_systolic ? `${visit.vitals.bp_systolic}/${visit.vitals.bp_diastolic} mmHg` : "—"}
+                        {visit.vitals.pulse_bpm ? ` • ${visit.vitals.pulse_bpm} bpm` : ""}
+                        {visit.vitals.spo2_percent ? ` • SpO₂ ${visit.vitals.spo2_percent}%` : ""}
+                        {visit.vitals.bmi ? ` • BMI ${visit.vitals.bmi}` : ""}
+                      </div>
+                    </div>
+                    <div className="bg-slate-50 p-2 rounded border border-slate-100">
+                      <div className="text-slate-500">Work-up</div>
+                      <div className="font-mono truncate">
+                        {visit.workup.chief_complaint || "—"}
+                      </div>
+                    </div>
+                    <div className="bg-slate-50 p-2 rounded border border-slate-100">
+                      <div className="text-slate-500">Prescription</div>
+                      <div className="font-mono">
+                        {visit.prescription ? `${visit.prescription.items?.length || 0} medicine(s) • ${visit.prescription.is_within_6m ? "Valid (<6M)" : "Expired (>6M)"}` : "None"}
+                      </div>
+                    </div>
+                  </div>
+
+                  {visit.prescription && (
+                    <div className="border-t border-slate-100 pt-3">
+                      <div className="font-semibold text-xs text-slate-700">Medicines:</div>
+                      <div className="flex flex-wrap gap-2 mt-1">
+                        {visit.prescription.items.slice(0, 5).map((item: any, i: number) => (
+                          <span key={i} className="px-2 py-0.5 bg-blue-50 border border-blue-100 rounded text-xs text-blue-800">
+                            {item.brand_name} ({item.salt_composition} {item.dosage_strength}) × {item.duration_days}d
+                          </span>
+                        ))}
+                        {visit.prescription.items.length > 5 && (
+                          <span className="px-2 py-0.5 bg-slate-100 border border-slate-200 rounded text-xs text-slate-600">
+                            +{visit.prescription.items.length - 5} more
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              ))}
+            </div>
+          </section>
+        )}
+
+        {/* Phase 1: Receipts List */}
+        {receipts && (
+          <section className="bg-white p-6 rounded-xl border border-slate-200 shadow-sm space-y-4 print:hidden">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h2 className="text-lg font-bold">Receipts ({receipts.total_receipts} total)</h2>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => handleExportAllPdfs(patientId)}
+                  disabled={exportLoading}
+                  className="px-3 py-1.5 rounded-lg bg-emerald-700 text-white text-xs font-medium hover:bg-emerald-800 disabled:opacity-50"
+                >
+                  {exportLoading ? "⏳ Exporting..." : "📦 Download All as ZIP"}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleLoadFullHistory(patientId)}
+                  disabled={historyLoading}
+                  className="px-3 py-1.5 rounded-lg border border-slate-300 bg-slate-50 text-slate-800 text-xs font-medium hover:bg-slate-100 disabled:opacity-50"
+                >
+                  {historyLoading ? "⏳" : "📖 Full History"}
+                </button>
+              </div>
+            </div>
+            <div className="overflow-x-auto">
+              <table className="w-full text-sm">
+                <thead>
+                  <tr className="bg-slate-50 border-b border-slate-200">
+                    <th className="text-left p-2 font-semibold text-slate-700">Date</th>
+                    <th className="text-left p-2 font-semibold text-slate-700">Receipt #</th>
+                    <th className="text-left p-2 font-semibold text-slate-700">Clinic</th>
+                    <th className="text-left p-2 font-semibold text-slate-700">Fee (₹)</th>
+                    <th className="text-left p-2 font-semibold text-slate-700">Status</th>
+                    <th className="text-left p-2 font-semibold text-slate-700">Visit ID</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {receipts.receipts.map((r, idx) => (
+                    <tr key={idx} className="border-b border-slate-100 hover:bg-slate-50">
+                      <td className="p-2 font-mono text-xs">{r.visit_date.split("T")[0]}</td>
+                      <td className="p-2 font-semibold">{r.receipt_number}</td>
+                      <td className="p-2 text-slate-600">{r.clinic_id}</td>
+                      <td className="p-2 text-slate-700">{r.fee_amount_inr.toFixed(2)}</td>
+                      <td className="p-2">
+                        <span className={`px-2 py-0.5 rounded text-xs font-medium ${
+                          r.status === "RX_SIGNED" ? "bg-emerald-100 text-emerald-800" :
+                          r.status === "DISPENSED" ? "bg-blue-100 text-blue-800" :
+                          r.status === "VITALS_RECORDED" ? "bg-amber-100 text-amber-800" :
+                          r.status === "WORKUP_IN_PROGRESS" ? "bg-violet-100 text-violet-800" :
+                          r.status === "READY_FOR_DOCTOR" ? "bg-indigo-100 text-indigo-800" :
+                          r.status === "IN_CONSULTATION" ? "bg-red-100 text-red-800" :
+                          "bg-slate-100 text-slate-800"
+                        }`}>
+                          {r.status}
+                        </span>
+                      </td>
+                      <td className="p-2 font-mono text-xs text-slate-500">{r.visit_id.slice(0, 8)}...</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+            {receipts.total_receipts > receipts.limit && (
+              <div className="flex justify-center gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => handleLoadReceipts(patientId, Math.max(0, (receipts.offset || 0) - receipts.limit), receipts.limit)}
+                  disabled={receipts.offset === 0 || receiptsLoading}
+                  className="px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-slate-800 text-xs font-medium hover:bg-slate-100 disabled:opacity-50"
+                >
+                  ← Previous
+                </button>
+                <span className="px-3 py-1.5 text-xs text-slate-600 flex items-center">
+                  Page {Math.floor((receipts.offset || 0) / receipts.limit) + 1} of {Math.ceil(receipts.total_receipts / receipts.limit)}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => handleLoadReceipts(patientId, (receipts.offset || 0) + receipts.limit, receipts.limit)}
+                  disabled={(receipts.offset || 0) + receipts.limit >= receipts.total_receipts || receiptsLoading}
+                  className="px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-slate-800 text-xs font-medium hover:bg-slate-100 disabled:opacity-50"
+                >
+                  Next →
+                </button>
+              </div>
+            )}
+          </section>
+        )}
+
       </div>
       <section className="mt-6 rounded-xl border border-slate-200 bg-white p-5 shadow-sm print:shadow-none">
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 pb-3">
@@ -691,7 +1116,18 @@ function PatientPortalPage() {
 
         <div className="mt-4 grid grid-cols-1 gap-4 md:grid-cols-3">
           <div className="rounded-lg border border-slate-200 bg-slate-50 p-3">
-            <div className="text-xs font-medium uppercase text-slate-500">Live Queue Status</div>
+            <div className="flex items-center justify-between">
+              <div className="text-xs font-medium uppercase text-slate-500">Live Queue Status</div>
+              <span
+                className={`inline-flex items-center gap-1 text-[10px] font-mono px-1.5 py-0.5 rounded ${
+                  wsConnected
+                    ? "bg-green-100 text-green-700"
+                    : "bg-red-100 text-red-700"
+                }`}
+              >
+                {wsConnected ? "● WS" : "● WS"}
+              </span>
+            </div>
             <div className="mt-1 text-sm font-semibold text-slate-900">
               {liveQueueItem
                 ? `Token #${liveQueueItem.token_number ?? "Pending"} — ${liveQueueItem.status ?? "IN_QUEUE"}`
@@ -701,6 +1137,11 @@ function PatientPortalPage() {
               {liveQueueItem?.receipt_number
                 ? `Receipt: ${liveQueueItem.receipt_number}`
                 : "Shows current clinic queue & receipt stage"}
+              {queuePosition && queueTotal && (
+                <span className="ml-2 font-mono text-slate-700">
+                  | Position: {queuePosition}/{queueTotal}
+                </span>
+              )}
             </div>
           </div>
 
