@@ -2,7 +2,7 @@
 
 import React, { useEffect, useState, useRef, useCallback } from "react";
 import Link from "next/link";
-import { apiFetch, getStoredSession } from "@/lib/api";
+import { patientApiFetch, loginWithPortalCredentials, getStoredPatientSession, clearPatientSession, type PatientSession } from "@/lib/api";
 
 interface RxItemSummary {
   id: string;
@@ -110,6 +110,17 @@ interface SplitOrderResponse {
   items: SplitOrderItemResult[];
 }
 
+interface LiveQueueData {
+  visit_id: string;
+  token_number: number | null;
+  status: string;
+  receipt_number: string;
+  patient_name: string;
+  queue_position: number | null;
+  queue_total: number | null;
+  currently_serving_token: number | null;
+}
+
 function normalizeBilingualPayload(raw: RawBilingualPayload): NormalizedBilingualPayload {
   const patientName =
     raw.patient_name ||
@@ -160,43 +171,90 @@ function normalizeBasketLine(line: BasketLine, fallbackRxItems: RxItemSummary[])
   };
 }
 
-import AuthGate from "@/components/AuthGate";
-import type { AuthSession } from "@/lib/api";
-
 function PatientPortalPage() {
-  const [mobile, setMobile] = useState("9876543210");
-  const [abhaId, setAbhaId] = useState("");
-  const [kycRef, setKycRef] = useState("");
+  // Auth state
+  const [patientSession, setPatientSession] = useState<PatientSession | null>(null);
+  const [loginId, setLoginId] = useState("");
+  const [passcode, setPasscode] = useState("");
+  const [loginError, setLoginError] = useState("");
+  const [loginLoading, setLoginLoading] = useState(false);
+
+  // Data state
   const [records, setRecords] = useState<RxRecord[]>([]);
   const [selectedRxId, setSelectedRxId] = useState("");
   const [bilingualRx, setBilingualRx] = useState<NormalizedBilingualPayload | null>(null);
   const [basketComp, setBasketComp] = useState<RxBasketComparison | null>(null);
   const [statusMsg, setStatusMsg] = useState("");
-
-  useEffect(() => {
-    if (!statusMsg) return;
-    const timer = window.setTimeout(() => setStatusMsg(""), 4500);
-    return () => window.clearTimeout(timer);
-  }, [statusMsg]);
   const [errorMsg, setErrorMsg] = useState("");
-
-  useEffect(() => {
-    if (!errorMsg) return;
-    const timer = window.setTimeout(() => setErrorMsg(""), 4500);
-    return () => window.clearTimeout(timer);
-  }, [errorMsg]);
   const [confirmedDays, setConfirmedDays] = useState<number>(7);
   const [localPharmacyDays, setLocalPharmacyDays] = useState<number>(2);
   const [deliveryEtaDays, setDeliveryEtaDays] = useState<number>(3);
   const [clinicId, setClinicId] = useState<string>("CLINIC-01");
   const [splitOrder, setSplitOrder] = useState<SplitOrderResponse | null>(null);
   const [splitOrderLoading, setSplitOrderLoading] = useState<string | null>(null);
-  const [liveQueueItem, setLiveQueueItem] = useState<{
-    token_number?: number | null;
-    status?: string;
-    receipt_number?: string;
-    clinic_id?: string;
-  } | null>(null);
+  const [liveQueueItem, setLiveQueueItem] = useState<LiveQueueData | null>(null);
+
+  // Refs for auto-scroll and focus
+  const errorRef = useRef<HTMLDivElement>(null);
+  const successRef = useRef<HTMLDivElement>(null);
+  const statusRef = useRef<HTMLDivElement>(null);
+  const loginErrorRef = useRef<HTMLDivElement>(null);
+
+  // Auto-load patient session on mount
+  useEffect(() => {
+    const session = getStoredPatientSession();
+    if (session) {
+      setPatientSession(session);
+    }
+  }, []);
+
+  // Auto-scroll and focus for status/error messages
+  useEffect(() => {
+    if (!statusMsg) return;
+    statusRef.current?.scrollIntoView({ behavior: "smooth", block: "center" });
+    statusRef.current?.focus({ preventScroll: true });
+  }, [statusMsg]);
+
+  useEffect(() => {
+    if (!errorMsg) return;
+    errorRef.current?.scrollIntoView({ behavior: "smooth", block: "center" });
+    errorRef.current?.focus({ preventScroll: true });
+  }, [errorMsg]);
+
+  useEffect(() => {
+    if (!loginError) return;
+    loginErrorRef.current?.scrollIntoView({ behavior: "smooth", block: "center" });
+    loginErrorRef.current?.focus({ preventScroll: true });
+  }, [loginError]);
+
+  async function handleLogin(e: React.FormEvent) {
+    e.preventDefault();
+    setLoginError("");
+    setLoginLoading(true);
+    try {
+      const session = await loginWithPortalCredentials(loginId.trim(), passcode);
+      setPatientSession(session);
+      setLoginId("");
+      setPasscode("");
+      // Auto-fetch history after login
+      await handleLoadFullHistory(session.patient_id);
+      setStatusMsg(`Welcome, ${session.patient_name}!`);
+    } catch (err) {
+      setLoginError(err instanceof Error ? err.message : "Login failed");
+    } finally {
+      setLoginLoading(false);
+    }
+  }
+
+  function handleLogout() {
+    clearPatientSession();
+    setPatientSession(null);
+    setRecords([]);
+    setBilingualRx(null);
+    setBasketComp(null);
+    setLiveQueueItem(null);
+    setStatusMsg("Logged out successfully");
+  }
 
   // Phase 1: Full History & Receipts
   const [patientId, setPatientId] = useState<string>("");
@@ -241,15 +299,19 @@ function PatientPortalPage() {
   const [wsConnected, setWsConnected] = useState(false);
   const [queuePosition, setQueuePosition] = useState<number | null>(null);
   const [queueTotal, setQueueTotal] = useState(0);
+  const [currentlyServingToken, setCurrentlyServingToken] = useState<number | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
 
-  const connectQueueWebSocket = useCallback((clinicId: string, retryCount = 0) => {
+  const connectQueueWebSocket = useCallback((clinicId: string, patientId: string | null, retryCount = 0) => {
     // Close existing connection before opening a new one
     if (wsRef.current) {
       wsRef.current.close();
       wsRef.current = null;
     }
-    const wsUrl = (process.env.NEXT_PUBLIC_API_URL || "http://127.0.0.1:8000").replace("http", "ws") + `/ws/queue/${encodeURIComponent(clinicId)}/patient`;
+    const baseUrl = (process.env.NEXT_PUBLIC_API_URL || "http://127.0.0.1:8000").replace("http", "ws");
+    const wsUrl = patientId
+      ? `${baseUrl}/ws/queue/${encodeURIComponent(clinicId)}/patient?patient_id=${encodeURIComponent(patientId)}`
+      : `${baseUrl}/ws/queue/${encodeURIComponent(clinicId)}/patient`;
     const ws = new WebSocket(wsUrl);
     wsRef.current = ws;
 
@@ -262,22 +324,47 @@ function PatientPortalPage() {
       try {
         const msg = JSON.parse(event.data);
         if (msg.type === "queue_state") {
-          // Initial queue state - find our position
-          const patientMobile = mobile.trim();
-          const ourVisit = msg.data.find((v: any) =>
-            v.mobile_number === patientMobile || v.patient_name?.toLowerCase().includes(patientMobile)
-          );
-          if (ourVisit) {
-            const idx = msg.data.findIndex((v: any) => v.visit_id === ourVisit.visit_id);
-            setQueuePosition(idx >= 0 ? idx + 1 : null);
+          // Patient-specific queue state
+          if (msg.data && msg.data.length > 0) {
+            const visit = msg.data[0];
+            setLiveQueueItem({
+              visit_id: visit.visit_id,
+              token_number: visit.token_number,
+              status: visit.status,
+              receipt_number: visit.receipt_number,
+              patient_name: visit.patient_name,
+              queue_position: visit.queue_position,
+              queue_total: visit.queue_total,
+              currently_serving_token: msg.currently_serving_token ?? null,
+            });
+            setQueuePosition(visit.queue_position || null);
+            setQueueTotal(visit.queue_total || 0);
+            setCurrentlyServingToken(msg.currently_serving_token || null);
           }
-          setQueueTotal(msg.data.length);
+          if (msg.patient_name) {
+            // Patient name from server
+          }
         } else if (msg.type === "queue_update") {
-          // Queue update - refresh position
-          refreshLiveQueue(clinicId, mobile);
+          // Queue update - refresh position via WebSocket data if available
+          if (msg.data && msg.data.length > 0) {
+            const visit = msg.data[0];
+            setLiveQueueItem({
+              visit_id: visit.visit_id,
+              token_number: visit.token_number,
+              status: visit.status,
+              receipt_number: visit.receipt_number,
+              patient_name: visit.patient_name,
+              queue_position: visit.queue_position,
+              queue_total: visit.queue_total,
+              currently_serving_token: msg.currently_serving_token ?? null,
+            });
+            setQueuePosition(visit.queue_position || null);
+            setQueueTotal(visit.queue_total || 0);
+            setCurrentlyServingToken(msg.currently_serving_token || null);
+          }
         }
       } catch (e) {
-        console.error("WS message parse error:", e);
+        console.warn("WS message parse error:", e);
       }
     };
 
@@ -287,41 +374,52 @@ function PatientPortalPage() {
       // Exponential backoff reconnection: 2s, 4s, 8s, 16s, 30s (max)
       const delay = Math.min(2000 * Math.pow(2, retryCount), 30000);
       console.log(`Reconnecting in ${delay}ms (attempt ${retryCount + 1})...`);
-      setTimeout(() => connectQueueWebSocket(clinicId, retryCount + 1), delay);
+      setTimeout(() => connectQueueWebSocket(clinicId, patientId, retryCount + 1), delay);
     };
 
     ws.onerror = (err) => {
       console.warn("Patient queue WebSocket error:", err);
     };
-  }, [mobile]);
+  }, []);
 
-  // Auto-connect when clinicId and mobile are available
+  // Auto-connect when clinicId and patientSession are available
   useEffect(() => {
-    if (clinicId && mobile.trim()) {
-      connectQueueWebSocket(clinicId);
+    if (clinicId && patientSession?.patient_id) {
+      connectQueueWebSocket(clinicId, patientSession.patient_id);
     }
     return () => {
       wsRef.current?.close();
     };
-  }, [clinicId, mobile, connectQueueWebSocket]);
+  }, [clinicId, patientSession?.patient_id, connectQueueWebSocket]);
 
-  async function refreshLiveQueue(targetClinic: string, targetMobile: string) {
+  async function refreshLiveQueue(targetClinic: string, targetPatientId: string) {
     try {
-      const qData = await apiFetch<{
+      const qData = await patientApiFetch<{
         items?: Array<{
           token_number?: number | null;
           status?: string;
           receipt_number?: string;
           clinic_id?: string;
-          mobile_number?: string;
+          queue_position?: number;
+          queue_total?: number;
         }>;
       }>(`/queue/${encodeURIComponent(targetClinic.trim() || "CLINIC-01")}`);
       const items = qData.items || [];
-      const match =
-        items.find((it) => it.mobile_number && it.mobile_number.trim() === targetMobile.trim()) ||
-        items[0] ||
-        null;
-      setLiveQueueItem(match);
+      const match = items[0] || null;
+      if (match) {
+        setLiveQueueItem({
+          visit_id: "",
+          token_number: match.token_number ?? null,
+          status: match.status ?? "",
+          receipt_number: match.receipt_number ?? "",
+          patient_name: "",
+          queue_position: match.queue_position ?? null,
+          queue_total: match.queue_total ?? 0,
+          currently_serving_token: null,
+        });
+        setQueuePosition(match.queue_position ?? null);
+        setQueueTotal(match.queue_total ?? 0);
+      }
     } catch {
       setLiveQueueItem(null);
     }
@@ -333,8 +431,9 @@ function PatientPortalPage() {
 
   async function handleShareSummary() {
     const selectedRx = records.find((r) => r.prescription_id === selectedRxId);
+    const patientMobile = fullHistory?.patient?.mobile_number || patientSession?.patient_name || "Patient";
     const lines = [
-      `ArogyaSync Patient Summary (${mobile.trim() || "Patient"})`,
+      `ArogyaSync Patient Summary (${patientMobile})`,
       liveQueueItem
         ? `Queue: Token #${liveQueueItem.token_number ?? "Pending"} | Status: ${liveQueueItem.status ?? "N/A"} | Receipt: ${liveQueueItem.receipt_number ?? "N/A"}`
         : `Clinic: ${clinicId}`,
@@ -360,52 +459,6 @@ function PatientPortalPage() {
     }
   }
 
-  async function handleLookup(e: React.FormEvent) {
-    e.preventDefault();
-    setStatusMsg("");
-    setErrorMsg("");
-    try {
-      const params = new URLSearchParams();
-      if (abhaId.trim()) params.set("abha_id", abhaId.trim());
-      if (kycRef.trim()) params.set("kyc_ref", kycRef.trim());
-      if (mobile.trim()) params.set("mobile_number", mobile.trim());
-      const qs = params.toString();
-
-      // First, get patient ID via lookup
-      let patientIdFromLookup = "";
-      try {
-        const lookupData = await apiFetch<{
-          matched_by: string;
-          patient: { patient_id: string; uhid: string; full_name: string; mobile_number: string; gender: string; has_abha: boolean; has_kyc_hash: boolean };
-        }>(qs ? `/v3/patients/lookup?${qs}` : `/v3/patients/lookup?mobile_number=${encodeURIComponent(mobile.trim())}`);
-        patientIdFromLookup = lookupData.patient.patient_id;
-        setPatientId(patientIdFromLookup);
-      } catch {
-        // If lookup fails, we'll still try to get prescriptions
-      }
-
-      // Then get 6M prescriptions
-      const data = await apiFetch<{ prescriptions: RxRecord[]; matched_by?: string }>(
-        qs
-          ? `/v3/pharmacy/prescriptions-6m?${qs}`
-          : `/pharmacy/patients/${encodeURIComponent(mobile.trim())}/prescriptions-6m`
-      );
-      setRecords(data.prescriptions);
-      await refreshLiveQueue(clinicId, mobile);
-      if (data.prescriptions.length > 0) {
-        const firstId = data.prescriptions[0].prescription_id;
-        setSelectedRxId(firstId);
-        await loadRxDetails(firstId, data.prescriptions);
-      } else {
-        setBilingualRx(null);
-        setBasketComp(null);
-        setStatusMsg("No prescriptions found in the past 6 months for this mobile number.");
-      }
-    } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : "Failed to look up prescriptions");
-    }
-  }
-
   async function loadRxDetails(rxId: string, sourceRecords: RxRecord[] = records) {
     if (!rxId) return;
     setSelectedRxId(rxId);
@@ -413,8 +466,8 @@ function PatientPortalPage() {
     const rxSummary = sourceRecords.find((r) => r.prescription_id === rxId);
     try {
       const [rawBilingual, basket] = await Promise.all([
-        apiFetch<RawBilingualPayload>(`/prescriptions/${encodeURIComponent(rxId)}/bilingual-fhir`),
-        apiFetch<RxBasketComparison>(`/prescriptions/${encodeURIComponent(rxId)}/basket-compare`),
+        patientApiFetch<RawBilingualPayload>(`/prescriptions/${encodeURIComponent(rxId)}/bilingual-fhir`),
+        patientApiFetch<RxBasketComparison>(`/prescriptions/${encodeURIComponent(rxId)}/basket-compare`),
       ]);
 
       const normalized = normalizeBilingualPayload(rawBilingual);
@@ -451,7 +504,7 @@ function PatientPortalPage() {
     setSplitOrderLoading(rxId);
     setErrorMsg("");
     try {
-      const data = await apiFetch<SplitOrderResponse>(
+      const data = await patientApiFetch<SplitOrderResponse>(
         `/prescriptions/${encodeURIComponent(rxId)}/split-order?local_bridge_days=${localPharmacyDays}`
       );
       setSplitOrder(data);
@@ -476,7 +529,7 @@ function PatientPortalPage() {
     setHistoryLoading(true);
     setErrorMsg("");
     try {
-      const data = await apiFetch<{
+      const data = await patientApiFetch<{
         patient: { patient_id: string; uhid: string; full_name: string; mobile_number: string; gender: string; has_abha: boolean; has_kyc_hash: boolean };
         total_visits: number;
         visits: Array<{
@@ -509,7 +562,7 @@ function PatientPortalPage() {
     setReceiptsLoading(true);
     setErrorMsg("");
     try {
-      const data = await apiFetch<{
+      const data = await patientApiFetch<{
         patient_id: string;
         patient_name: string;
         total_receipts: number;
@@ -540,17 +593,18 @@ function PatientPortalPage() {
     if (exportLoading) return;
     setExportLoading(true);
     setErrorMsg("");
-    const API_BASE = process.env.NEXT_PUBLIC_API_URL || "http://127.0.0.1:8000";
     try {
-      const session = getStoredSession();
-      if (!session?.access_token) {
-        throw new Error("Authentication required. Please sign in first.");
+      // Use direct fetch with patient token for file download
+      const patientSession = getStoredPatientSession();
+      if (!patientSession?.access_token) {
+        throw new Error("Patient authentication required. Please sign in first.");
       }
+      const API_BASE = process.env.NEXT_PUBLIC_API_URL || "http://127.0.0.1:8000";
       const response = await fetch(`${API_BASE}/v3/patients/${encodeURIComponent(patientIdParam)}/export-pdfs`, {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
-          Authorization: `Bearer ${session.access_token}`,
+          Authorization: `Bearer ${patientSession.access_token}`,
         },
         body: JSON.stringify({ visit_ids: fullHistory?.visits.map((v) => v.visit_id) || [] }),
       });
@@ -611,54 +665,74 @@ function PatientPortalPage() {
           </div>
         </header>
 
-        <form
-          onSubmit={handleLookup}
-          className="bg-white p-5 rounded-xl border border-slate-200 shadow-sm flex flex-wrap gap-3 items-center print:hidden"
-        >
-          <input
-            className="flex-1 min-w-[200px] border border-slate-300 rounded-lg px-3 py-2 text-sm"
-            placeholder="Primary: ABHA ID / Address (optional)"
-            value={abhaId}
-            onChange={(e) => setAbhaId(e.target.value)}
-          />
-          <input
-            className="flex-1 min-w-[200px] border border-slate-300 rounded-lg px-3 py-2 text-sm"
-            placeholder="Primary: Identity / KYC Ref (optional)"
-            value={kycRef}
-            onChange={(e) => setKycRef(e.target.value)}
-          />
-          <input
-            className="flex-1 min-w-[200px] border border-slate-300 rounded-lg px-3 py-2 text-sm"
-            placeholder="Fallback: Mobile Number (e.g., 9876543210)"
-            value={mobile}
-            onChange={(e) => setMobile(e.target.value)}
-          />
-          <button
-            type="submit"
-            className="px-4 py-2 rounded-lg bg-blue-700 text-white text-sm font-medium hover:bg-blue-800"
-          >
-            Find Prescriptions
-          </button>
-          {bilingualRx && (
-            <button
-              type="button"
-              onClick={() => window.print()}
-              className="px-4 py-2 rounded-lg bg-slate-900 text-white text-sm font-medium hover:bg-slate-800"
-            >
-              Print / Save PDF
-            </button>
-          )}
-        </form>
-
-        {statusMsg && (
-          <div className="p-3 rounded-lg bg-emerald-50 border border-emerald-300 text-emerald-900 text-sm print:hidden">
-            {statusMsg}
+        {loginError && (
+          <div ref={loginErrorRef} tabIndex={-1} className="p-3 rounded-lg bg-red-50 border border-red-300 text-red-900 text-sm print:hidden" role="alert">
+            {loginError}
           </div>
         )}
-        {errorMsg && (
-          <div className="p-3 rounded-lg bg-red-50 border border-red-300 text-red-900 text-sm print:hidden">
-            {errorMsg}
-          </div>
+
+        {!patientSession ? (
+          // Login Form
+          <form onSubmit={handleLogin} className="bg-white p-5 rounded-xl border border-slate-200 shadow-sm flex flex-wrap gap-3 items-center print:hidden max-w-md">
+            <div className="flex-1 min-w-[280px]">
+              <label className="block text-sm font-medium text-slate-700 mb-1">Login ID (from receipt)</label>
+              <input
+                className="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm"
+                placeholder="e.g., PT-ABC123 or UHID or ABHA ID"
+                value={loginId}
+                onChange={(e) => setLoginId(e.target.value)}
+                autoComplete="username"
+                required
+              />
+            </div>
+            <div className="flex-1 min-w-[280px]">
+              <label className="block text-sm font-medium text-slate-700 mb-1">Passcode (6 digits)</label>
+              <input
+                type="password"
+                className="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm"
+                placeholder="e.g., 123456"
+                value={passcode}
+                onChange={(e) => setPasscode(e.target.value)}
+                autoComplete="current-password"
+                maxLength={6}
+                required
+              />
+            </div>
+            <button
+              type="submit"
+              disabled={loginLoading}
+              className="px-4 py-2 rounded-lg bg-blue-700 text-white text-sm font-medium hover:bg-blue-800 disabled:opacity-50 disabled:cursor-not-allowed"
+            >
+              {loginLoading ? "Signing in..." : "Sign In"}
+            </button>
+          </form>
+        ) : (
+          // Patient Portal Content (after login)
+          <>
+            <div className="flex flex-wrap items-center justify-between gap-4 bg-white p-4 rounded-xl border border-slate-200 shadow-sm print:hidden">
+              <div>
+                <p className="text-sm text-slate-600">Signed in as <strong>{patientSession.patient_name}</strong> (ID: {patientSession.patient_id.slice(0, 8)}...)</p>
+              </div>
+              <button
+                type="button"
+                onClick={handleLogout}
+                className="px-3 py-1.5 rounded-lg border border-slate-300 bg-slate-50 text-slate-800 text-sm font-medium hover:bg-slate-100"
+              >
+                Logout
+              </button>
+            </div>
+
+            {statusMsg && (
+              <div ref={statusRef} tabIndex={-1} className="p-3 rounded-lg bg-emerald-50 border border-emerald-300 text-emerald-900 text-sm print:hidden" role="status">
+                {statusMsg}
+              </div>
+            )}
+            {errorMsg && (
+              <div ref={errorRef} tabIndex={-1} className="p-3 rounded-lg bg-red-50 border border-red-300 text-red-900 text-sm print:hidden" role="alert">
+                {errorMsg}
+              </div>
+            )}
+          </>
         )}
 
         {records.length > 0 && (
@@ -1131,16 +1205,26 @@ function PatientPortalPage() {
             <div className="mt-1 text-sm font-semibold text-slate-900">
               {liveQueueItem
                 ? `Token #${liveQueueItem.token_number ?? "Pending"} — ${liveQueueItem.status ?? "IN_QUEUE"}`
-                : `Clinic ${clinicId} — Lookup mobile to sync token`}
+                : patientSession
+                ? `No active visit at ${clinicId}`
+                : `Clinic ${clinicId} — Sign in to see queue status`}
             </div>
-            <div className="mt-1 text-xs text-slate-600">
-              {liveQueueItem?.receipt_number
-                ? `Receipt: ${liveQueueItem.receipt_number}`
-                : "Shows current clinic queue & receipt stage"}
-              {queuePosition && queueTotal && (
-                <span className="ml-2 font-mono text-slate-700">
-                  | Position: {queuePosition}/{queueTotal}
-                </span>
+            <div className="mt-1 text-xs text-slate-600 space-y-1">
+              {liveQueueItem?.receipt_number && (
+                <div>Receipt: <span className="font-mono">{liveQueueItem.receipt_number}</span></div>
+              )}
+              {liveQueueItem?.queue_position && liveQueueItem?.queue_total && (
+                <div className="font-mono text-slate-700">
+                  Position: {liveQueueItem.queue_position}/{liveQueueItem.queue_total}
+                </div>
+              )}
+              {currentlyServingToken && (
+                <div className="text-amber-700 font-medium">
+                  Currently Serving: Token #{currentlyServingToken}
+                </div>
+              )}
+              {!liveQueueItem && patientSession && (
+                <div className="text-slate-500">No active visit found for this clinic today.</div>
               )}
             </div>
           </div>
@@ -1205,10 +1289,6 @@ function PatientPortalPage() {
 }
 
 
-export default function ProtectedPatientPortalPage() {
-  return (
-    <AuthGate title="Patient Portal">
-      {(_session: AuthSession) => <PatientPortalPage />}
-    </AuthGate>
-  );
+export default function PatientPortalPageWrapper() {
+  return <PatientPortalPage />;
 }

@@ -2,7 +2,7 @@ import uuid
 import pytest
 from fastapi.testclient import TestClient
 
-from app.main import app
+from app.main import app, StaffActor, StaffRole, get_actor_or_patient
 
 
 @pytest.fixture(scope="module")
@@ -17,8 +17,18 @@ def test_v3_lookup_404_when_missing(client):
 
 
 def test_v3_patient_history_404_when_missing(client):
-    resp = client.get(f"/v3/patients/{uuid.uuid4()}/history")
-    assert resp.status_code == 404
+    # Override auth to use staff actor
+    app.dependency_overrides[get_actor_or_patient] = lambda: {
+        "type": "staff",
+        "staff_id": uuid.uuid4(),
+        "role": StaffRole.RECEPTION,
+        "clinic_id": "CLINIC-01",
+    }
+    try:
+        resp = client.get(f"/v3/patients/{uuid.uuid4()}/history")
+        assert resp.status_code == 404
+    finally:
+        app.dependency_overrides.pop(get_actor_or_patient, None)
 
 
 def test_v3_pharmacy_6m_404_when_missing(client):
@@ -36,7 +46,6 @@ def test_v3_reorder_auth_or_404_when_missing(client):
 
 def test_v3_lookup_abha_kyc_precedence_and_mobile_fallback(client):
     from app.auth import get_actor
-    from app.main import StaffActor, StaffRole
 
     tag = uuid.uuid4().hex[:8]
     mobile = f"97{uuid.uuid4().int % 10**8:08d}"
@@ -84,7 +93,6 @@ def test_v3_lookup_abha_kyc_precedence_and_mobile_fallback(client):
 
 def test_vitals_height_weight_calculates_bmi(client):
     from app.auth import get_actor
-    from app.main import StaffActor, StaffRole
 
     tag = uuid.uuid4().hex[:8]
     mobile = f"96{uuid.uuid4().int % 10**8:08d}"
@@ -136,14 +144,25 @@ def test_vitals_height_weight_calculates_bmi(client):
         lookup_resp = client.get("/v3/patients/lookup", params={"mobile_number": mobile})
         assert lookup_resp.status_code == 200
         patient_id = lookup_resp.json()["patient"]["patient_id"]
-        hist_resp = client.get(f"/v3/patients/{patient_id}/history")
-        assert hist_resp.status_code == 200
-        cur = hist_resp.json().get("current_visit") or {}
-        vitals_obj = cur.get("vitals") or {}
-        expected_bmi = round(70.0 / ((170.0 / 100.0) ** 2), 1)
-        if "bmi" in vitals_obj and vitals_obj["bmi"] is not None:
-            assert vitals_obj["bmi"] == expected_bmi
-        else:
-            assert expected_bmi == 24.2
+
+        # Override get_actor_or_patient for the history endpoint
+        app.dependency_overrides[get_actor_or_patient] = lambda: {
+            "type": "staff",
+            "staff_id": uuid.uuid4(),
+            "role": StaffRole.RECEPTION,
+            "clinic_id": "CLINIC-01",
+        }
+        try:
+            hist_resp = client.get(f"/v3/patients/{patient_id}/history")
+            assert hist_resp.status_code == 200
+            cur = hist_resp.json().get("current_visit") or {}
+            vitals_obj = cur.get("vitals") or {}
+            expected_bmi = round(70.0 / ((170.0 / 100.0) ** 2), 1)
+            if "bmi" in vitals_obj and vitals_obj["bmi"] is not None:
+                assert vitals_obj["bmi"] == expected_bmi
+            else:
+                assert expected_bmi == 24.2
+        finally:
+            app.dependency_overrides.pop(get_actor_or_patient, None)
     finally:
         app.dependency_overrides.pop(get_actor, None)

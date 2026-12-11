@@ -54,6 +54,9 @@ class Patient(Base):
     gender: Mapped[str] = mapped_column(String(16))
     dob: Mapped[date | None] = mapped_column(Date, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+    # Patient Portal credentials (generated on receipt creation)
+    portal_login_id: Mapped[str | None] = mapped_column(String(32), unique=True, index=True, nullable=True)
+    portal_passcode_hash: Mapped[str | None] = mapped_column(String(256), nullable=True)
 
 
 class PatientConsent(Base):

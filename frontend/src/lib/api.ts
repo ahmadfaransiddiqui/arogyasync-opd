@@ -16,10 +16,20 @@ export interface AuthSession {
   clinic_id: string | null;
 }
 
+export interface PatientSession {
+  access_token: string;
+  token_type: string;
+  patient_id: string;
+  patient_name: string;
+  clinic_id: string | null;
+}
+
 const API_BASE = process.env.NEXT_PUBLIC_API_URL || "http://127.0.0.1:8000";
 const SESSION_STORAGE_KEY = "arogyasync_v2_auth_session";
+const PATIENT_SESSION_STORAGE_KEY = "arogyasync_v2_patient_session";
 
 let activeSession: AuthSession | null = null;
+let activePatientSession: PatientSession | null = null;
 
 function readStorageSession(): AuthSession | null {
   if (typeof window === "undefined") return null;
@@ -50,6 +60,100 @@ export function setStoredSession(session: AuthSession | null): void {
 
 export function clearSession(): void {
   setStoredSession(null);
+}
+
+// Patient session functions
+function readPatientStorageSession(): PatientSession | null {
+  if (typeof window === "undefined") return null;
+  try {
+    const raw = window.localStorage.getItem(PATIENT_SESSION_STORAGE_KEY);
+    if (!raw) return null;
+    return JSON.parse(raw) as PatientSession;
+  } catch {
+    return null;
+  }
+}
+
+export function getStoredPatientSession(): PatientSession | null {
+  if (activePatientSession) return activePatientSession;
+  activePatientSession = readPatientStorageSession();
+  return activePatientSession;
+}
+
+export function setStoredPatientSession(session: PatientSession | null): void {
+  activePatientSession = session;
+  if (typeof window === "undefined") return;
+  if (session) {
+    window.localStorage.setItem(PATIENT_SESSION_STORAGE_KEY, JSON.stringify(session));
+  } else {
+    window.localStorage.removeItem(PATIENT_SESSION_STORAGE_KEY);
+  }
+}
+
+export function clearPatientSession(): void {
+  setStoredPatientSession(null);
+}
+
+export async function loginWithPortalCredentials(
+  login_id: string,
+  passcode: string
+): Promise<PatientSession> {
+  const res = await fetch(`${API_BASE}/v3/patient-portal/login`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ login_id, passcode }),
+    cache: "no-store",
+  });
+
+  if (!res.ok) {
+    const errBody = await res.json().catch(() => ({ detail: "Sign-in failed" }));
+    throw new Error(
+      typeof errBody.detail === "string"
+        ? errBody.detail
+        : "Invalid credentials or unauthorized account"
+    );
+  }
+
+  const session = (await res.json()) as PatientSession;
+  setStoredPatientSession(session);
+  return session;
+}
+
+export async function patientApiFetch<T>(
+  path: string,
+  options: RequestInit = {}
+): Promise<T> {
+  const session = getStoredPatientSession();
+  if (!session?.access_token) {
+    throw new Error("Patient authentication required. Please sign in first.");
+  }
+
+  const { headers, ...rest } = options;
+  const res = await fetch(`${API_BASE}${path}`, {
+    ...rest,
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${session.access_token}`,
+      ...(headers || {}),
+    },
+    cache: "no-store",
+  });
+
+  if (res.status === 401) {
+    clearPatientSession();
+    throw new Error("Patient session expired or unauthorized. Please sign in again.");
+  }
+
+  if (!res.ok) {
+    const errBody = await res.json().catch(() => ({ detail: res.statusText }));
+    throw new Error(
+      typeof errBody.detail === "string"
+        ? errBody.detail
+        : JSON.stringify(errBody.detail)
+    );
+  }
+
+  return res.json() as Promise<T>;
 }
 
 export async function loginWithCredentials(
