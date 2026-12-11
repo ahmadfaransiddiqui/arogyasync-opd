@@ -75,12 +75,37 @@ def evaluate_pharmacy_reorder_eligibility(
                 "reason": f"REGULATORY_LOCK_{item.schedule_class.value}_SINGLE_DISPENSE_ONLY",
             }
 
-    total_allowed_dispenses = 1 + max(0, item.max_refills_allowed)
-    if item.dispensed_count >= total_allowed_dispenses:
-        return {"eligible": False, "reason": "REFILL_QUOTA_EXHAUSTED"}
+    # Calculate total prescribed units for this item
+    daily_freq = _estimate_daily_frequency(item.frequency_en)
+    total_prescribed_units = item.duration_days * max(1, daily_freq)
+
+    # Check if all prescribed units have been dispensed
+    if item.dispensed_count >= total_prescribed_units:
+        return {"eligible": False, "reason": "PRESCRIPTION_FULLY_DISPENSED"}
+
+    # For refill tracking: if max_refills_allowed > 0, track refill cycles separately
+    # But within a single prescription, allow dispensing up to total_prescribed_units
+    # regardless of how many dispense events occur
+    remaining_units = total_prescribed_units - item.dispensed_count
 
     return {
         "eligible": True,
-        "remaining_dispenses": total_allowed_dispenses - item.dispensed_count,
+        "remaining_dispenses": remaining_units,  # Now represents remaining units, not events
         "valid_until": rx.valid_until.isoformat(),
+        "total_prescribed_units": total_prescribed_units,
+        "dispensed_count": item.dispensed_count,
     }
+
+
+def _estimate_daily_frequency(frequency_en: str) -> int:
+    """Estimate daily frequency from English frequency string."""
+    freq_lower = frequency_en.lower()
+    if "once" in freq_lower or "od" in freq_lower or "1-0-0" in freq_lower:
+        return 1
+    elif "twice" in freq_lower or "bd" in freq_lower or "1-0-1" in freq_lower or "0-1-0" in freq_lower:
+        return 2
+    elif "thrice" in freq_lower or "tds" in freq_lower or "1-1-1" in freq_lower:
+        return 3
+    elif "four" in freq_lower or "qid" in freq_lower:
+        return 4
+    return 1

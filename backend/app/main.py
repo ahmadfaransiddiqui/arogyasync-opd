@@ -3,14 +3,17 @@ from app.price_comparator import BasketCompareRequest, compare_basket_prices, Sp
 import hashlib
 import uuid
 import json
+import secrets
+import jwt
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone, timedelta
 from typing import Dict, Set, Optional
-from fastapi import FastAPI, Depends, HTTPException, status, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, Depends, HTTPException, status, WebSocket, WebSocketDisconnect, Header
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 from sqlalchemy import select, func
 from sqlalchemy.ext.asyncio import AsyncSession
+from passlib.context import CryptContext
 
 from app.config import settings
 from app.auth import StaffActor, create_access_token, hash_password, require_roles, verify_password
@@ -23,6 +26,7 @@ from app.state_machine import (
     assert_valid_transition,
     record_vitals_and_assign_token,
     evaluate_pharmacy_reorder_eligibility,
+    _estimate_daily_frequency,
 )
 from app.abdm import (
     ABDMService,
@@ -127,6 +131,44 @@ def hash_identity_token(raw_token: str | None) -> str | None:
     return hashlib.sha256(salted).hexdigest()
 
 
+# Portal credentials hashing
+portal_pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
+
+
+def generate_portal_login_id(uhid: str) -> str:
+    """Generate unique portal login ID from UHID."""
+    suffix = uhid[-6:].upper() if len(uhid) >= 6 else uhid.upper()
+    return f"PT-{suffix}"
+
+
+def generate_portal_passcode() -> str:
+    """Generate 6-digit numeric passcode."""
+    return f"{secrets.randbelow(900000) + 100000:06d}"
+
+
+def hash_portal_passcode(passcode: str) -> str:
+    """Hash passcode with bcrypt."""
+    return portal_pwd_context.hash(passcode)
+
+
+def verify_portal_passcode(passcode: str, hashed: str) -> bool:
+    """Verify passcode against bcrypt hash."""
+    return portal_pwd_context.verify(passcode, hashed)
+
+
+def create_patient_access_token(patient_id: uuid.UUID, patient_name: str, expires_minutes: int = 43200) -> str:
+    """Create JWT for patient portal access (default 30 days)."""
+    now = datetime.now(timezone.utc)
+    payload = {
+        "sub": str(patient_id),
+        "role": "PATIENT",
+        "patient_name": patient_name,
+        "iat": int(now.timestamp()),
+        "exp": int((now + timedelta(minutes=expires_minutes)).timestamp()),
+    }
+    return jwt.encode(payload, settings.jwt_secret_key, algorithm="HS256")
+
+
 class ReceptionVisitCreate(BaseModel):
     clinic_id: str = Field(min_length=1, max_length=36)
     uhid: str = Field(min_length=1, max_length=32)
@@ -180,6 +222,12 @@ class PrescriptionCreateInput(BaseModel):
 
 class DispenseInput(BaseModel):
     prescription_item_id: uuid.UUID
+
+
+class CustomDispenseInput(BaseModel):
+    prescription_item_id: uuid.UUID
+    custom_quantity: int = Field(ge=1, description="Custom quantity to dispense")
+    notes: str | None = None
 
 
 @app.get("/health")
@@ -373,6 +421,8 @@ async def create_receipt_visit(
         mobile_number=payload.mobile_number,
         uhid=payload.uhid,
     )
+    portal_login_id = None
+    portal_passcode = None
     if patient is None:
         patient = Patient(
             uhid=payload.uhid,
@@ -385,6 +435,15 @@ async def create_receipt_visit(
         )
         db.add(patient)
         await db.flush()
+        # Generate portal credentials for new patient
+        portal_login_id = generate_portal_login_id(payload.uhid)
+        # Ensure uniqueness
+        existing = (await db.execute(select(Patient.id).where(Patient.portal_login_id == portal_login_id))).scalar_one_or_none()
+        if existing:
+            portal_login_id = f"PT-{uuid.uuid4().hex[:8].upper()}"
+        portal_passcode = generate_portal_passcode()
+        patient.portal_login_id = portal_login_id
+        patient.portal_passcode_hash = hash_portal_passcode(portal_passcode)
     else:
         cleaned_name = payload.full_name.strip()
         if cleaned_name and patient.full_name != cleaned_name:
@@ -400,7 +459,21 @@ async def create_receipt_visit(
         kyc_hash = hash_identity_token(payload.optional_kyc_ref)
         if kyc_hash and not patient.identity_token_hash:
             patient.identity_token_hash = kyc_hash
+        # Generate/regenerate portal credentials on every receipt creation
+        # Always generate a new passcode (plaintext returned once, hashed stored)
+        if not patient.portal_login_id:
+            portal_login_id = generate_portal_login_id(payload.uhid)
+            existing = (await db.execute(select(Patient.id).where(Patient.portal_login_id == portal_login_id))).scalar_one_or_none()
+            if existing:
+                portal_login_id = f"PT-{uuid.uuid4().hex[:8].upper()}"
+            patient.portal_login_id = portal_login_id
+        else:
+            portal_login_id = patient.portal_login_id
+        # Always generate a fresh passcode for this visit
+        portal_passcode = generate_portal_passcode()
+        patient.portal_passcode_hash = hash_portal_passcode(portal_passcode)
 
+    # Include portal_login_id in WebSocket notification for existing patients too
     consent = PatientConsent(
         patient_id=patient.id,
         purpose="OPD_CONSULTATION_AND_PHARMACY_LOOKUP",
@@ -448,7 +521,7 @@ async def create_receipt_visit(
         raise HTTPException(status_code=409, detail="Could not allocate a unique receipt number")
 
     # Notify WebSocket clients of new visit in queue
-    await notify_queue_changed(payload.clinic_id, "visit_created", {
+    ws_payload = {
         "visit_id": str(visit.id),
         "token_number": visit.token_number,
         "status": visit.status.value,
@@ -456,9 +529,19 @@ async def create_receipt_visit(
         "patient_name": patient.full_name,
         "mobile_number": patient.mobile_number,
         "uhid": patient.uhid,
-    })
+    }
+    if portal_login_id:
+        ws_payload["portal_login_id"] = portal_login_id
+    if portal_passcode:
+        ws_payload["portal_passcode"] = portal_passcode
+    await notify_queue_changed(payload.clinic_id, "visit_created", ws_payload)
 
-    return {"visit_id": str(visit.id), "receipt_number": visit.receipt_number, "status": visit.status.value}
+    response = {"visit_id": str(visit.id), "receipt_number": visit.receipt_number, "status": visit.status.value}
+    if portal_login_id:
+        response["portal_login_id"] = portal_login_id
+    if portal_passcode:
+        response["portal_passcode"] = portal_passcode
+    return response
 
 
 @app.post("/nursing/visits/{visit_id}/vitals-token")
@@ -860,6 +943,79 @@ async def pharmacy_dispense_item(
     return {"item_id": str(item.id), "dispensed_count": item.dispensed_count, "visit_status": visit.status.value}
 
 
+@app.post("/pharmacist/dispense-custom")
+async def pharmacist_dispense_custom(
+    payload: CustomDispenseInput,
+    db: AsyncSession = Depends(get_db),
+    _: StaffActor = Depends(require_roles(StaffRole.PHARMACIST)),
+):
+    """Dispense a custom quantity for a prescription item (patient-requested quantity)."""
+    item = (
+        await db.execute(select(PrescriptionItem).where(PrescriptionItem.id == payload.prescription_item_id))
+    ).scalar_one_or_none()
+    if item is None:
+        raise HTTPException(status_code=404, detail="Prescription item not found")
+
+    rx = (await db.execute(select(Prescription).where(Prescription.id == item.prescription_id))).scalar_one()
+
+    # Calculate total required units for this item
+    # duration_days * frequency_per_day (simplified: assume frequency_en contains daily count)
+    # For simplicity, we use the existing dispensed_count logic - total prescribed = dispensed_count + remaining
+    # We'll estimate total required from duration and frequency
+    total_required = item.duration_days * max(1, _estimate_daily_frequency(item.frequency_en))
+    remaining = total_required - item.dispensed_count
+
+    if payload.custom_quantity > remaining:
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "error": "Custom quantity exceeds remaining prescribed amount",
+                "requested": payload.custom_quantity,
+                "remaining": max(0, remaining),
+                "total_required": total_required,
+                "already_dispensed": item.dispensed_count,
+            },
+        )
+
+    if payload.custom_quantity <= 0:
+        raise HTTPException(status_code=400, detail="Custom quantity must be positive")
+
+    # Check eligibility for the prescription (not per unit)
+    eligibility = evaluate_pharmacy_reorder_eligibility(rx, item)
+    if not eligibility["eligible"]:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={"reason": eligibility["reason"], "schedule_class": item.schedule_class.value},
+        )
+
+    item.dispensed_count += payload.custom_quantity
+    visit = (await db.execute(select(OPDVisit).where(OPDVisit.id == rx.visit_id))).scalar_one()
+    visit.status = VisitStatus.DISPENSED
+    await db.commit()
+
+    # Notify WebSocket clients of dispense completion
+    await notify_queue_changed(visit.clinic_id, "dispensed", {
+        "visit_id": str(visit.id),
+        "prescription_id": str(rx.id),
+        "token_number": visit.token_number,
+        "status": visit.status.value,
+        "receipt_number": visit.receipt_number,
+        "item_id": str(item.id),
+        "dispensed_count": item.dispensed_count,
+        "custom_quantity": payload.custom_quantity,
+        "notes": payload.notes,
+    })
+
+    return {
+        "item_id": str(item.id),
+        "dispensed_count": item.dispensed_count,
+        "custom_quantity": payload.custom_quantity,
+        "remaining": max(0, total_required - item.dispensed_count),
+        "visit_status": visit.status.value,
+        "notes": payload.notes,
+    }
+
+
 @app.get("/queue/{clinic_id}")
 async def get_daily_queue(
     clinic_id: str,
@@ -1022,6 +1178,45 @@ async def get_bilingual_fhir_prescription(
         diagnosis_icd10=rx.diagnosis_icd10,
         items=serialized_items,
     )
+
+
+@app.get("/prescriptions/{prescription_id}/items")
+async def get_prescription_items(
+    prescription_id: uuid.UUID,
+    db: AsyncSession = Depends(get_db),
+    _: StaffActor = Depends(
+        require_roles(StaffRole.MAIN_DOC, StaffRole.WORKUP_DOC, StaffRole.PHARMACIST, StaffRole.RECEPTION)
+    ),
+):
+    """Get all prescription items with their IDs for a prescription."""
+    rx = (await db.execute(select(Prescription).where(Prescription.id == prescription_id))).scalar_one_or_none()
+    if rx is None:
+        raise HTTPException(status_code=404, detail="Prescription not found")
+
+    items = (
+        await db.execute(select(PrescriptionItem).where(PrescriptionItem.prescription_id == rx.id))
+    ).scalars().all()
+
+    return {
+        "prescription_id": str(rx.id),
+        "items": [
+            {
+                "id": str(it.id),
+                "salt_composition": it.salt_composition,
+                "brand_name": it.brand_name,
+                "dosage_strength": it.dosage_strength,
+                "frequency_en": it.frequency_en,
+                "frequency_hi": it.frequency_hi,
+                "duration_days": it.duration_days,
+                "tapering_instructions": it.tapering_instructions,
+                "schedule_class": it.schedule_class.value,
+                "max_refills_allowed": it.max_refills_allowed,
+                "dispensed_count": it.dispensed_count,
+                "verbatim_transcript_quote": it.verbatim_transcript_quote,
+            }
+            for it in items
+        ],
+    }
 
 
 @app.post("/pharmacy/basket-compare")
@@ -1860,6 +2055,34 @@ async def _resolve_patient_by_keys(
     return None, None
 
 
+# Dual-dependency: accept either staff or patient JWT
+async def get_actor_or_patient(
+    authorization: str | None = Header(default=None),
+    db: AsyncSession = Depends(get_db),
+):
+    """Accept either staff or patient JWT."""
+    if not authorization or not authorization.startswith("Bearer "):
+        raise HTTPException(status_code=401, detail="Missing or invalid Authorization header")
+    token = authorization.split(" ")[1]
+    try:
+        payload = jwt.decode(token, settings.jwt_secret_key, algorithms=["HS256"])
+        if payload.get("role") == "PATIENT":
+            patient_id = uuid.UUID(payload.get("sub"))
+            patient = (await db.execute(select(Patient).where(Patient.id == patient_id))).scalar_one_or_none()
+            if not patient:
+                raise HTTPException(status_code=404, detail="Patient not found")
+            return {"type": "patient", "patient_id": patient_id, "clinic_id": payload.get("clinic_id")}
+        else:
+            # Staff actor - reuse existing logic
+            staff_id = uuid.UUID(payload.get("staff_id"))
+            staff = (await db.execute(select(StaffAccount).where(StaffAccount.id == staff_id))).scalar_one_or_none()
+            if not staff or not staff.is_active:
+                raise HTTPException(status_code=401, detail="Invalid staff session")
+            return {"type": "staff", "staff_id": staff_id, "role": staff.role, "clinic_id": staff.clinic_id}
+    except (jwt.PyJWTError, ValueError) as e:
+        raise HTTPException(status_code=401, detail=f"Invalid token: {e}")
+
+
 @app.get("/v3/patients/lookup")
 async def v3_lookup_patient(
     abha_id: str | None = None,
@@ -1896,7 +2119,12 @@ async def v3_lookup_patient(
 async def v3_patient_history(
     patient_id: uuid.UUID,
     db: AsyncSession = Depends(get_db),
+    actor: dict = Depends(get_actor_or_patient),
 ):
+    # Verify access: staff can access any, patient can only access their own
+    if actor["type"] == "patient" and actor["patient_id"] != patient_id:
+        raise HTTPException(status_code=403, detail="Patients can only access their own history")
+
     patient = (
         await db.execute(select(Patient).where(Patient.id == patient_id))
     ).scalar_one_or_none()
@@ -1997,8 +2225,13 @@ async def v3_patient_history(
 async def v3_patient_history_full(
     patient_id: uuid.UUID,
     db: AsyncSession = Depends(get_db),
+    actor: dict = Depends(get_actor_or_patient),
 ):
     """Full patient history: ALL visits, ALL receipts, ALL prescriptions (no 6-month limit)."""
+    # Verify access: staff can access any, patient can only access their own
+    if actor["type"] == "patient" and actor["patient_id"] != patient_id:
+        raise HTTPException(status_code=403, detail="Patients can only access their own history")
+
     patient = (
         await db.execute(select(Patient).where(Patient.id == patient_id))
     ).scalar_one_or_none()
@@ -2098,8 +2331,13 @@ async def v3_patient_receipts(
     limit: int = 50,
     offset: int = 0,
     db: AsyncSession = Depends(get_db),
+    actor: dict = Depends(get_actor_or_patient),
 ):
     """Paginated receipt list for a patient."""
+    # Verify access: staff can access any, patient can only access their own
+    if actor["type"] == "patient" and actor["patient_id"] != patient_id:
+        raise HTTPException(status_code=403, detail="Patients can only access their own receipts")
+
     patient = (
         await db.execute(select(Patient).where(Patient.id == patient_id))
     ).scalar_one_or_none()
@@ -2150,11 +2388,16 @@ async def v3_patient_export_pdfs(
     patient_id: uuid.UUID,
     visit_ids: list[uuid.UUID] | None = None,
     db: AsyncSession = Depends(get_db),
+    actor: dict = Depends(get_actor_or_patient),
 ):
     """
     Batch PDF export for patient visits.
     Returns a ZIP file containing visit summary PDFs.
     """
+    # Verify access: staff can access any, patient can only access their own
+    if actor["type"] == "patient" and actor["patient_id"] != patient_id:
+        raise HTTPException(status_code=403, detail="Patients can only export their own visit PDFs")
+
     import io
     import zipfile
     from fastapi.responses import StreamingResponse
@@ -2230,6 +2473,95 @@ async def v3_patient_export_pdfs(
         io.BytesIO(zip_buffer.getvalue()),
         media_type="application/zip",
         headers={"Content-Disposition": f'attachment; filename="patient_{patient.uhid}_visits.zip"'},
+    )
+
+
+# =====================================================================
+# Patient Portal Authentication
+# =====================================================================
+
+class PatientActor(BaseModel):
+    patient_id: uuid.UUID
+    clinic_id: str | None = None
+
+
+async def get_patient_actor(
+    authorization: str = Depends(lambda x: x.headers.get("Authorization") if hasattr(x, "headers") else None),
+    db: AsyncSession = Depends(get_db),
+) -> PatientActor:
+    """Extract and verify patient JWT from Authorization header."""
+    if not authorization or not authorization.startswith("Bearer "):
+        raise HTTPException(status_code=401, detail="Missing or invalid Authorization header")
+    token = authorization.split(" ")[1]
+    try:
+        payload = jwt.decode(token, settings.jwt_secret_key, algorithms=["HS256"])
+        if payload.get("role") != "PATIENT":
+            raise HTTPException(status_code=403, detail="Patient access required")
+        patient_id = uuid.UUID(payload.get("sub"))
+        clinic_id = payload.get("clinic_id")
+    except (jwt.PyJWTError, ValueError) as e:
+        raise HTTPException(status_code=401, detail=f"Invalid token: {e}")
+    patient = (await db.execute(select(Patient).where(Patient.id == patient_id))).scalar_one_or_none()
+    if not patient:
+        raise HTTPException(status_code=404, detail="Patient not found")
+    return PatientActor(patient_id=patient_id, clinic_id=clinic_id)
+
+
+class PortalLoginRequest(BaseModel):
+    login_id: str = Field(min_length=1, description="Portal login ID, UHID, or ABHA ID")
+    passcode: str = Field(min_length=6, max_length=6, description="6-digit passcode")
+
+
+class PortalLoginResponse(BaseModel):
+    access_token: str
+    token_type: str = "bearer"
+    patient_id: str
+    patient_name: str
+    clinic_id: str | None = None
+
+
+@app.post("/v3/patient-portal/login", response_model=PortalLoginResponse)
+async def patient_portal_login(
+    payload: PortalLoginRequest,
+    db: AsyncSession = Depends(get_db),
+):
+    """Authenticate patient with portal login ID and passcode (or UHID/ABHA ID)."""
+    # Try to find patient by portal_login_id, uhid, or abha_number
+    patient = None
+    login_id = payload.login_id.strip()
+
+    if login_id.startswith("PT-"):
+        patient = (await db.execute(select(Patient).where(Patient.portal_login_id == login_id))).scalar_one_or_none()
+    elif login_id.startswith("UHID-"):
+        # UHID format: UHID-XXXXXXXX
+        patient = (await db.execute(select(Patient).where(Patient.uhid == login_id))).scalar_one_or_none()
+    elif login_id.startswith("ABHA-") or (login_id.count("-") == 3 and all(part.isdigit() for part in login_id.split("-"))):
+        # ABHA ID format: 12-3456-7890-1234 (4 numeric groups separated by -)
+        # Could also be ABHA address
+        patient = (await db.execute(select(Patient).where(Patient.abha_number == login_id))).scalar_one_or_none()
+        if not patient:
+            patient = (await db.execute(select(Patient).where(Patient.abha_address == login_id))).scalar_one_or_none()
+    else:
+        # Try UHID as fallback
+        patient = (await db.execute(select(Patient).where(Patient.uhid == login_id))).scalar_one_or_none()
+
+    if not patient:
+        raise HTTPException(status_code=401, detail="Invalid login ID or passcode")
+
+    if not patient.portal_passcode_hash:
+        raise HTTPException(status_code=401, detail="Patient portal not activated. Contact reception.")
+
+    if not verify_portal_passcode(payload.passcode, patient.portal_passcode_hash):
+        raise HTTPException(status_code=401, detail="Invalid login ID or passcode")
+
+    # Create patient JWT (30 days expiry)
+    token = create_patient_access_token(patient.id, patient.full_name)
+
+    return PortalLoginResponse(
+        access_token=token,
+        patient_id=str(patient.id),
+        patient_name=patient.full_name,
+        clinic_id=None,
     )
 
 
@@ -2409,6 +2741,7 @@ async def v3_pharmacy_prescriptions_6m(
                     "frequency_hi": it.frequency_hi,
                     "duration_days": it.duration_days,
                     "schedule_class": it.schedule_class,
+                    "dispensed_count": it.dispensed_count,
                 }
                 for it in items
             ],
@@ -2560,37 +2893,105 @@ async def parse_prescription_endpoint(
 # =====================================================================
 
 @app.websocket("/ws/queue/{clinic_id}/patient")
-async def websocket_patient_queue(websocket: WebSocket, clinic_id: str):
-    """Patient-facing WebSocket for live queue position updates."""
+async def websocket_patient_queue(websocket: WebSocket, clinic_id: str, patient_id: str | None = None):
+    """Patient-facing WebSocket for live queue position updates.
+
+    If patient_id is provided (as query param), filters queue to that patient's visits
+    and includes queue position and currently serving token.
+    """
     await manager.connect(websocket, clinic_id, "patient")
     try:
         # Send initial queue state
         from app.db import AsyncSessionLocal
         async with AsyncSessionLocal() as db:
-            from app.models import OPDVisit
+            from app.models import OPDVisit, Patient
             from sqlalchemy import select
-            visits = (await db.execute(
-                select(OPDVisit)
-                .where(OPDVisit.clinic_id == clinic_id, OPDVisit.visit_date == datetime.now(timezone.utc).date())
-                .order_by(OPDVisit.token_number.asc().nulls_last())
-            )).scalars().all()
-            queue_data = [
-                {
-                    "visit_id": str(v.id),
-                    "token_number": v.token_number,
-                    "status": v.status.value,
-                    "receipt_number": v.receipt_number,
-                    "patient_name": (await db.execute(
-                        select(Patient.full_name).where(Patient.id == v.patient_id)
-                    )).scalar_one_or_none() or "Unknown",
-                }
-                for v in visits
-            ]
-            await websocket.send_json({
-                "type": "queue_state",
-                "clinic_id": clinic_id,
-                "data": queue_data,
-            })
+            today = datetime.now(timezone.utc).date()
+
+            if patient_id:
+                # Patient-specific queue: find patient and their visits for today
+                patient_uuid = uuid.UUID(patient_id)
+                patient = (await db.execute(select(Patient).where(Patient.id == patient_uuid))).scalar_one_or_none()
+                if not patient:
+                    await websocket.send_json({
+                        "type": "error",
+                        "message": "Patient not found",
+                    })
+                    return
+
+                visits = (await db.execute(
+                    select(OPDVisit)
+                    .where(
+                        OPDVisit.clinic_id == clinic_id,
+                        OPDVisit.visit_date == today,
+                        OPDVisit.patient_id == patient_uuid
+                    )
+                    .order_by(OPDVisit.token_number.asc().nulls_last())
+                )).scalars().all()
+
+                # Get all visits for queue position calculation
+                all_visits = (await db.execute(
+                    select(OPDVisit)
+                    .where(OPDVisit.clinic_id == clinic_id, OPDVisit.visit_date == today)
+                    .order_by(OPDVisit.token_number.asc().nulls_last())
+                )).scalars().all()
+
+                # Find currently serving token (first non-DISPENSED/CANCELLED)
+                currently_serving = None
+                for v in all_visits:
+                    if v.status not in (VisitStatus.DISPENSED, VisitStatus.CANCELLED):
+                        currently_serving = v.token_number
+                        break
+
+                queue_data = [
+                    {
+                        "visit_id": str(v.id),
+                        "token_number": v.token_number,
+                        "status": v.status.value,
+                        "receipt_number": v.receipt_number,
+                        "patient_name": patient.full_name,
+                    }
+                    for v in visits
+                ]
+
+                # Calculate queue position for each visit
+                for q in queue_data:
+                    if q["token_number"]:
+                        position = sum(1 for v in all_visits if v.token_number and v.token_number <= q["token_number"] and v.status not in (VisitStatus.DISPENSED, VisitStatus.CANCELLED))
+                        q["queue_position"] = position
+                        q["queue_total"] = len([v for v in all_visits if v.status not in (VisitStatus.DISPENSED, VisitStatus.CANCELLED)])
+
+                await websocket.send_json({
+                    "type": "queue_state",
+                    "clinic_id": clinic_id,
+                    "data": queue_data,
+                    "currently_serving_token": currently_serving,
+                    "patient_name": patient.full_name,
+                })
+            else:
+                # General queue view (existing behavior)
+                visits = (await db.execute(
+                    select(OPDVisit)
+                    .where(OPDVisit.clinic_id == clinic_id, OPDVisit.visit_date == today)
+                    .order_by(OPDVisit.token_number.asc().nulls_last())
+                )).scalars().all()
+                queue_data = [
+                    {
+                        "visit_id": str(v.id),
+                        "token_number": v.token_number,
+                        "status": v.status.value,
+                        "receipt_number": v.receipt_number,
+                        "patient_name": (await db.execute(
+                            select(Patient.full_name).where(Patient.id == v.patient_id)
+                        )).scalar_one_or_none() or "Unknown",
+                    }
+                    for v in visits
+                ]
+                await websocket.send_json({
+                    "type": "queue_state",
+                    "clinic_id": clinic_id,
+                    "data": queue_data,
+                })
         # Keep connection alive
         while True:
             await websocket.receive_text()  # Ping/pong or client messages

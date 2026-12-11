@@ -45,6 +45,9 @@ interface RxItem {
   salt_composition: string;
   brand_name: string;
   dosage_strength: string;
+  frequency_en?: string | null;
+  frequency_hi?: string | null;
+  duration_days?: number | null;
   schedule_class: string;
   dispensed_count: number;
   eligibility: {
@@ -195,6 +198,7 @@ export default function HomePage() {
 
   useEffect(() => {
     if (!feedback) return;
+    feedbackRef.current?.scrollIntoView({ behavior: "smooth", block: "center" });
     feedbackRef.current?.focus({ preventScroll: true });
     const timer = window.setTimeout(() => setFeedback(""), 4500);
     const onFocusIn = (ev: FocusEvent) => {
@@ -211,6 +215,7 @@ export default function HomePage() {
 
   useEffect(() => {
     if (!errorMsg) return;
+    errorRef.current?.scrollIntoView({ behavior: "smooth", block: "center" });
     errorRef.current?.focus({ preventScroll: true });
     const timer = window.setTimeout(() => setErrorMsg(""), 4500);
     const onFocusIn = (ev: FocusEvent) => {
@@ -231,6 +236,16 @@ export default function HomePage() {
   const [gender, setGender] = useState("Male");
   const [receiptNumber, setReceiptNumber] = useState("");
   const [feeInr, setFeeInr] = useState("500");
+
+  // Receipt confirmation card state
+  const [receiptConfirmation, setReceiptConfirmation] = useState<{
+    uhid: string;
+    receipt_number: string;
+    portal_login_id: string;
+    portal_passcode: string;
+    patient_name: string;
+  } | null>(null);
+  const receiptCardRef = React.useRef<HTMLDivElement | null>(null);
 
   const [bpSys, setBpSys] = useState("120");
   const [bpDia, setBpDia] = useState("80");
@@ -268,6 +283,9 @@ export default function HomePage() {
   const [splitOrderConfirmedDays, setSplitOrderConfirmedDays] = useState<number | null>(null);
   const [splitOrderResult, setSplitOrderResult] = useState<SplitOrderResponse | null>(null);
   const [splitOrderLoading, setSplitOrderLoading] = useState(false);
+
+  // Custom quantity dispense state: prescription_item_id -> custom quantity
+  const [customQuantities, setCustomQuantities] = useState<Record<string, number>>({});
 
   const [staffUsername, setStaffUsername] = useState("");
   const [staffFullName, setStaffFullName] = useState("");
@@ -307,9 +325,14 @@ export default function HomePage() {
       const data = await apiFetch<{ queue: QueueItem[] }>(
         `/queue/${encodeURIComponent(clinicId)}`
       );
-      setQueue(data.queue);
-      if (data.queue.length > 0 && !selectedVisitId) {
-        setSelectedVisitId(data.queue[0].visit_id);
+      const items = data.queue;
+      setQueue(items);
+      // Preserve selectedVisitId if it still exists in the new queue
+      if (selectedVisitId && items.some((item) => item.visit_id === selectedVisitId)) {
+        // Keep existing selection
+      } else if (items.length > 0) {
+        // Auto-select first item only if no selection or selection lost
+        setSelectedVisitId(items[0].visit_id);
       }
     } catch (err) {
       if (err instanceof Error && err.message.toLowerCase().includes("session")) {
@@ -529,7 +552,13 @@ export default function HomePage() {
     e.preventDefault();
     clearAlerts();
     try {
-      const res = await apiFetch<{ visit_id: string; receipt_number: string; status: string }>(
+      const res = await apiFetch<{
+        visit_id: string;
+        receipt_number: string;
+        status: string;
+        portal_login_id?: string;
+        portal_passcode?: string;
+      }>(
         "/reception/visits",
         {
           method: "POST",
@@ -546,10 +575,27 @@ export default function HomePage() {
         }
       );
       setSelectedVisitId(res.visit_id);
-      setFeedback(`Receipt ${res.receipt_number} created (${res.status})`);
-      setReceiptNumber(
-        generateClientReceiptNo()
-      );
+
+      // Show receipt confirmation card with portal credentials
+      if (res.portal_login_id && res.portal_passcode) {
+        setReceiptConfirmation({
+          uhid,
+          receipt_number: res.receipt_number,
+          portal_login_id: res.portal_login_id,
+          portal_passcode: res.portal_passcode,
+          patient_name: fullName,
+        });
+        // Auto-scroll to confirmation card
+        setTimeout(() => {
+          receiptCardRef.current?.scrollIntoView({ behavior: "smooth", block: "center" });
+          receiptCardRef.current?.focus({ preventScroll: true });
+        }, 50);
+      } else {
+        setReceiptConfirmation(null);
+        setFeedback(`Receipt ${res.receipt_number} created (${res.status})`);
+      }
+
+      setReceiptNumber(generateClientReceiptNo());
       await loadQueue();
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : "Failed to create visit");
@@ -967,14 +1013,81 @@ export default function HomePage() {
     e.preventDefault();
     clearAlerts();
     try {
-      const res = await apiFetch<{ prescriptions: RxRecord[] }>(
-        `/pharmacy/prescriptions/by-mobile/${encodeURIComponent(lookupMobile)}`
+      // Use v3 pharmacy endpoint with mobile_number parameter
+      const res = await apiFetch<{
+        matched_by: string;
+        patient_id: string;
+        patient_name: string;
+        latest_prescription_id: string | null;
+        prescriptions: Array<{
+          prescription_id: string;
+          visit_id: string;
+          diagnosis_text: string;
+          diagnosis_icd10: string | null;
+          signed_at: string;
+          valid_until: string;
+          is_within_6m: boolean;
+          items: Array<{
+            id: string;
+            brand_name: string;
+            salt_composition: string;
+            dosage_strength: string;
+            frequency_en: string;
+            frequency_hi: string;
+            duration_days: number;
+            schedule_class: string;
+            dispensed_count: number;
+          }>;
+        }>;
+      }>(
+        `/v3/pharmacy/prescriptions-6m?mobile_number=${encodeURIComponent(lookupMobile)}`
       );
-      setRxRecords(res.prescriptions);
-      setFeedback(res.prescriptions.length > 0 ? `Found ${res.prescriptions.length} prescription(s) in 6-month window` : `No 6-month prescriptions found for ${lookupMobile.trim() || "mobile"}`);
+
+      // Transform v3 response to RxRecord format expected by UI
+      const transformedRecords: RxRecord[] = res.prescriptions.map((rx) => ({
+        prescription_id: rx.prescription_id,
+        patient_name: res.patient_name,
+        signed_at: rx.signed_at,
+        valid_until: rx.valid_until,
+        items: rx.items.map((it) => {
+          const totalRequired = it.duration_days * _estimateDailyFrequency(it.frequency_en);
+          const dispensed = it.dispensed_count ?? 0;
+          const remaining = Math.max(0, totalRequired - dispensed);
+          return {
+            id: it.id,
+            salt_composition: it.salt_composition,
+            brand_name: it.brand_name,
+            dosage_strength: it.dosage_strength,
+            frequency_en: it.frequency_en,
+            frequency_hi: it.frequency_hi,
+            duration_days: it.duration_days,
+            schedule_class: it.schedule_class,
+            dispensed_count: dispensed,
+            eligibility: {
+              eligible: rx.is_within_6m && remaining > 0,
+              reason: !rx.is_within_6m ? "Prescription older than 6 months" : remaining <= 0 ? "Fully dispensed" : undefined,
+              remaining_dispenses: remaining,
+              valid_until: rx.valid_until,
+            },
+          };
+        }),
+      }));
+
+      setRxRecords(transformedRecords);
+      setFeedback(transformedRecords.length > 0 ? `Found ${transformedRecords.length} prescription(s) in 6-month window for ${res.patient_name}` : `No 6-month prescriptions found for ${lookupMobile.trim() || "mobile"}`);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : "Lookup failed");
     }
+  }
+
+  // Helper to estimate daily frequency from frequency_en string (mirrors backend logic)
+  function _estimateDailyFrequency(frequency_en: string): number {
+    const freq_lower = frequency_en.toLowerCase();
+    if (freq_lower.includes("once") || freq_lower.includes("od") || freq_lower.includes("1-0-0")) return 1;
+    if (freq_lower.includes("twice") || freq_lower.includes("bd") || freq_lower.includes("1-0-1") || freq_lower.includes("0-1-0")) return 2;
+    if (freq_lower.includes("thrice") || freq_lower.includes("tds") || freq_lower.includes("1-1-1")) return 3;
+    if (freq_lower.includes("four") || freq_lower.includes("qid")) return 4;
+    return 1;
   }
 
   async function handleDispenseItem(itemId: string) {
@@ -998,6 +1111,63 @@ export default function HomePage() {
       await loadQueue();
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : "Dispense blocked or failed");
+    }
+  }
+
+  async function handleCustomDispense(itemId: string, customQty: number, notes?: string) {
+    clearAlerts();
+    if (customQty <= 0) {
+      return setErrorMsg("Custom quantity must be positive");
+    }
+    const confirmed = window.confirm(
+      `Confirm dispensing ${customQty} unit(s) for item ${itemId}?`
+    );
+    if (!confirmed) {
+      return setFeedback("Custom dispense action cancelled.");
+    }
+    try {
+      const res = await apiFetch<{
+        item_id: string;
+        dispensed_count: number;
+        custom_quantity: number;
+        remaining: number;
+        visit_status: string;
+        notes: string | null;
+      }>(
+        "/pharmacist/dispense-custom",
+        {
+          method: "POST",
+          body: JSON.stringify({
+            prescription_item_id: itemId,
+            custom_quantity: customQty,
+            notes: notes || "",
+          }),
+        }
+      );
+      setFeedback(
+        `Custom dispensed ${res.custom_quantity} unit(s). Total dispensed: ${res.dispensed_count}. Remaining: ${res.remaining}`
+      );
+      // Clear custom quantity for this item
+      setCustomQuantities((prev) => {
+        const next = { ...prev };
+        delete next[itemId];
+        return next;
+      });
+      await handlePharmacyLookup({ preventDefault: () => {} } as React.FormEvent);
+      await loadQueue();
+    } catch (err) {
+      const errMsg = err instanceof Error ? err.message : "Custom dispense blocked or failed";
+      // Try to parse structured error
+      try {
+        const parsed = JSON.parse(errMsg);
+        if (parsed.detail?.error) {
+          setErrorMsg(`${parsed.detail.error}: Requested ${parsed.detail.requested}, Remaining ${parsed.detail.remaining}`);
+        } else {
+          setErrorMsg(errMsg);
+        }
+      } catch {
+        setErrorMsg(errMsg);
+      }
     }
   }
 
@@ -1381,9 +1551,68 @@ export default function HomePage() {
             )}
 
             {activeTab === "RECEPTION" && (
-              <form onSubmit={handleReceptionSubmit} className="space-y-4">
-                <h2 className="text-lg font-semibold">Reception — Register Visit &amp; Issue Receipt</h2>
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+              <>
+                {receiptConfirmation && (
+                  <div
+                    ref={receiptCardRef}
+                    tabIndex={0}
+                    className="mb-6 p-4 rounded-xl border-2 border-emerald-400 bg-emerald-50 shadow-lg animate-pulse"
+                    role="status"
+                    aria-live="polite"
+                  >
+                    <div className="flex items-center justify-between mb-3">
+                      <h3 className="text-lg font-bold text-emerald-900 flex items-center gap-2">
+                        <svg className="w-5 h-5" fill="currentColor" viewBox="0 0 20 20" aria-hidden="true">
+                          <path fillRule="evenodd" d="M10 18a8 8 0 100-16 8 8 0 000 16zm3.707-9.293a1 1 0 00-1.414-1.414L9 10.586 7.707 9.293a1 1 0 00-1.414 1.414l2 2a1 1 0 001.414 0l4-4z" clipRule="evenodd" />
+                        </svg>
+                        Visit Receipt Created — Patient Portal Credentials Ready
+                      </h3>
+                      <button
+                        type="button"
+                        onClick={() => setReceiptConfirmation(null)}
+                        className="p-1 rounded hover:bg-emerald-100 text-emerald-700 transition-colors"
+                        aria-label="Dismiss receipt confirmation"
+                      >
+                        <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true">
+                          <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M6 18L18 6M6 6l12 12" />
+                        </svg>
+                      </button>
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-sm">
+                      <div className="bg-white p-3 rounded-lg border border-emerald-200">
+                        <div className="text-xs font-medium text-emerald-700 uppercase tracking-wider">Patient Name</div>
+                        <div className="font-semibold text-slate-900">{receiptConfirmation.patient_name}</div>
+                      </div>
+                      <div className="bg-white p-3 rounded-lg border border-emerald-200">
+                        <div className="text-xs font-medium text-emerald-700 uppercase tracking-wider">UHID</div>
+                        <div className="font-mono font-semibold text-slate-900">{receiptConfirmation.uhid}</div>
+                      </div>
+                      <div className="bg-white p-3 rounded-lg border border-emerald-200">
+                        <div className="text-xs font-medium text-emerald-700 uppercase tracking-wider">Receipt #</div>
+                        <div className="font-mono font-semibold text-slate-900">{receiptConfirmation.receipt_number}</div>
+                      </div>
+                      <div className="bg-white p-3 rounded-lg border border-emerald-200">
+                        <div className="text-xs font-medium text-emerald-700 uppercase tracking-wider">Portal Login ID</div>
+                        <div className="font-mono font-semibold text-slate-900 text-lg">{receiptConfirmation.portal_login_id}</div>
+                      </div>
+                      <div className="sm:col-span-2 bg-white p-3 rounded-lg border border-emerald-200">
+                        <div className="text-xs font-medium text-emerald-700 uppercase tracking-wider">6-Digit Passcode (Plaintext — Shown Once)</div>
+                        <div className="font-mono font-bold text-slate-900 text-2xl letter-wider tracking-widest bg-emerald-50 px-3 py-2 rounded-lg border border-emerald-300 inline-block select-all">
+                          {receiptConfirmation.portal_passcode}
+                        </div>
+                        <p className="text-xs text-emerald-800 mt-2">
+                          ⚠️ Share this passcode with the patient securely. It will not be shown again.
+                        </p>
+                      </div>
+                    </div>
+                    <div className="mt-4 pt-3 border-t border-emerald-200 text-xs text-emerald-700">
+                      <p>Patient can now log in at the <strong>Patient Portal</strong> using the Login ID and Passcode above.</p>
+                    </div>
+                  </div>
+                )}
+                <form onSubmit={handleReceptionSubmit} className="space-y-4">
+                  <h2 className="text-lg font-semibold">Reception — Register Visit &amp; Issue Receipt</h2>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                   <div className="flex items-center gap-2">
                     <input className="w-full border p-2 rounded-lg text-sm" placeholder="UHID" value={uhid} onChange={(e) => setUhid(e.target.value)} />
                     <button
@@ -1404,6 +1633,7 @@ export default function HomePage() {
                   Create Visit Receipt
                 </button>
               </form>
+              </>
             )}
 
             {activeTab === "NURSE" && (
@@ -1623,81 +1853,169 @@ export default function HomePage() {
             )}
 
             {activeTab === "PHARMACIST" && (
-              <div className="space-y-4">
-                <h2 className="text-lg font-semibold">Pharmacist — 6-Month Rx Lookup, Reorder &amp; Dispense</h2>
-                <div className="flex flex-wrap items-center gap-2 rounded-lg border border-slate-200 bg-slate-50 p-2.5 text-xs">
-                  <input
-                    className="flex-1 min-w-[180px] border bg-white p-1.5 rounded text-xs"
-                    placeholder="Primary Key: ABHA ID / Address (optional)"
-                    value={pharmAbhaKey}
-                    onChange={(e) => setPharmAbhaKey(e.target.value)}
-                  />
-                  <label className="flex items-center gap-1.5 text-slate-700 font-medium">
-                    Reorder Days:
-                    <input
-                      type="number"
-                      min={1}
-                      max={180}
-                      value={pharmReorderDays}
-                      onChange={(e) => setPharmReorderDays(Math.max(1, Number(e.target.value) || 1))}
-                      className="w-16 border bg-white p-1 rounded text-xs"
-                    />
-                  </label>
+              <div className="space-y-4 min-w-0">
+                <h2 className="text-lg font-semibold truncate">Pharmacist — 6M Rx Lookup, Reorder &amp; Dispense</h2>
 
+                {/* Search Controls - responsive stacked layout */}
+                <div className="space-y-3">
+                  <div className="flex flex-col sm:flex-row gap-2 items-stretch">
+                    <input
+                      className="flex-1 min-w-0 border bg-white p-2 rounded-lg text-sm"
+                      placeholder="Primary Key: ABHA ID / Address / UHID (optional)"
+                      value={pharmAbhaKey}
+                      onChange={(e) => setPharmAbhaKey(e.target.value)}
+                    />
+                    <label className="flex items-center gap-1.5 text-slate-700 font-medium whitespace-nowrap shrink-0">
+                      Reorder Days:
+                      <input
+                        type="number"
+                        min={1}
+                        max={180}
+                        value={pharmReorderDays}
+                        onChange={(e) => setPharmReorderDays(Math.max(1, Number(e.target.value) || 1))}
+                        className="w-16 border bg-white p-1.5 rounded text-sm"
+                      />
+                    </label>
+                  </div>
+                  <form onSubmit={handlePharmacyLookup} className="flex flex-col sm:flex-row gap-2 items-stretch">
+                    <input
+                      className="flex-1 min-w-0 border p-2 rounded-lg text-sm"
+                      placeholder="Patient Mobile Number"
+                      value={lookupMobile}
+                      onChange={(e) => setLookupMobile(e.target.value)}
+                    />
+                    <button type="submit" className="px-4 py-2 rounded-lg bg-blue-700 text-white text-sm font-medium shrink-0 whitespace-nowrap">
+                      Search 6M Rx
+                    </button>
+                  </form>
                 </div>
-                <form onSubmit={handlePharmacyLookup} className="flex gap-2">
-                  <input
-                    className="flex-1 border p-2 rounded-lg text-sm"
-                    placeholder="Patient Mobile Number"
-                    value={lookupMobile}
-                    onChange={(e) => setLookupMobile(e.target.value)}
-                  />
-                  <button type="submit" className="px-4 py-2 rounded-lg bg-blue-700 text-white text-sm font-medium">
-                    Search 6M Rx
-                  </button>
-                </form>
+
+                {/* Results */}
                 <div className="space-y-3">
                   {rxRecords.map((rx) => (
                     <div key={rx.prescription_id} className="border border-slate-200 rounded-lg p-3 space-y-2">
-                      <div className="text-xs text-slate-500">
-                        Rx ID: <span className="font-mono">{rx.prescription_id}</span> | Patient: {rx.patient_name}
+                      <div className="text-xs text-slate-500 flex flex-wrap gap-2">
+                        <span>Rx ID: <span className="font-mono">{rx.prescription_id}</span></span>
+                        <span>Patient: {rx.patient_name}</span>
+                        <span className={`px-2 py-0.5 rounded text-[10px] font-medium ${
+                          rx.items.some(i => i.eligibility?.eligible) ? "bg-emerald-100 text-emerald-800" : "bg-amber-100 text-amber-800"
+                        }`}>
+                          {rx.items.some(i => i.eligibility?.eligible) ? "Within 6M" : "Expired"}
+                        </span>
                       </div>
-                      {rx.items.map((it) => (
-                        <div key={it.id} className="flex items-center justify-between bg-slate-50 p-2 rounded">
-                          <div className="text-sm">
-                            <span className="font-semibold">{it.brand_name}</span> ({it.salt_composition} {it.dosage_strength}) —{" "}
-                            <span className="font-mono text-xs">{it.schedule_class}</span> | Dispensed: {it.dispensed_count}
+                      {rx.items.map((it) => {
+                        // Estimate total required units from duration and frequency
+                        const dailyFreq = (it.frequency_en || "").toLowerCase().includes("twice") || (it.frequency_en || "").includes("1-0-1") || (it.frequency_en || "").includes("BD") ? 2 :
+                                          (it.frequency_en || "").toLowerCase().includes("thrice") || (it.frequency_en || "").includes("1-1-1") || (it.frequency_en || "").includes("TDS") ? 3 :
+                                          (it.frequency_en || "").toLowerCase().includes("four") || (it.frequency_en || "").includes("QID") ? 4 : 1;
+                        const totalRequired = (it.duration_days || 5) * dailyFreq;
+                        const remaining = Math.max(0, totalRequired - (it.dispensed_count || 0));
+                        // Default custom quantity to remaining (or 1 if fully dispensed)
+                        const defaultQty = remaining > 0 ? remaining : 1;
+                        const customQty = customQuantities[it.id] ?? defaultQty;
+                        const isEligible = it.eligibility?.eligible ?? false;
+                        const isFullyDispensed = remaining <= 0;
+
+                        return (
+                          <div key={it.id} className="bg-slate-50 p-3 rounded-lg space-y-2">
+                            {/* Medicine info row */}
+                            <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 text-sm min-w-0">
+                              <div className="flex-1 min-w-0">
+                                <span className="font-semibold truncate block sm:inline">{it.brand_name}</span>
+                                <span className="text-slate-600 text-xs block sm:inline"> ({it.salt_composition} {it.dosage_strength})</span>
+                                <span className="font-mono text-xs text-slate-500 ml-1">{it.schedule_class}</span>
+                              </div>
+                              <div className="flex flex-wrap items-center gap-1.5 text-xs shrink-0">
+                                <span className="px-2 py-0.5 rounded bg-white border border-slate-200">
+                                  Dispensed: <span className="font-mono">{it.dispensed_count}</span> / {totalRequired}
+                                </span>
+                                <span className={`px-2 py-0.5 rounded font-mono ${
+                                  isFullyDispensed ? "bg-emerald-100 text-emerald-800" : "bg-amber-100 text-amber-800"
+                                }`}>
+                                  Remaining: {remaining}
+                                </span>
+                                {!isEligible && (
+                                  <span className="px-2 py-0.5 rounded bg-red-100 text-red-800">Not Eligible</span>
+                                )}
+                              </div>
+                            </div>
+
+                            {/* Action row - responsive grid */}
+                            <div className="flex flex-col sm:flex-row gap-2 items-stretch">
+                              {/* Custom Quantity Input */}
+                              <div className="flex flex-1 sm:flex-none items-center gap-2 min-w-0">
+                                <label className="text-xs text-slate-600 shrink-0 whitespace-nowrap" htmlFor={`custom-qty-${it.id}`}>
+                                  Qty:
+                                </label>
+                                <input
+                                  id={`custom-qty-${it.id}`}
+                                  type="number"
+                                  min={1}
+                                  max={remaining > 0 ? remaining : 1}
+                                  value={customQty}
+                                  onChange={(e) => setCustomQuantities((prev) => ({ ...prev, [it.id]: Math.max(1, Math.min(remaining > 0 ? remaining : 1, Number(e.target.value) || 1)) }))}
+                                  className="w-16 sm:w-20 border border-slate-300 rounded px-2 py-1.5 text-sm text-right bg-white"
+                                  title="Custom quantity to dispense (max: remaining)"
+                                  disabled={isFullyDispensed || !isEligible}
+                                />
+                                <span className="text-xs text-slate-400 shrink-0">/ {remaining}</span>
+                              </div>
+
+                              {/* Action Buttons - wrap on narrow screens */}
+                              <div className="flex flex-wrap gap-2">
+                                <button
+                                  type="button"
+                                  onClick={() => handleLoadPrescriptionPriceComparison(rx.prescription_id)}
+                                  className="px-3 py-1.5 rounded bg-indigo-700 text-white text-xs font-medium hover:bg-indigo-800 shrink-0 whitespace-nowrap"
+                                >
+                                  Price &amp; 6M Check
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => handlePharmacyReorderV3(rx.prescription_id)}
+                                  className="px-3 py-1.5 rounded-lg border border-emerald-600 text-emerald-700 text-xs font-medium hover:bg-emerald-50 shrink-0 whitespace-nowrap"
+                                >
+                                  Reorder (6M)
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => handleDispenseItem(it.id)}
+                                  className="px-3 py-1.5 rounded bg-emerald-700 text-white text-xs font-medium hover:bg-emerald-800 shrink-0 whitespace-nowrap"
+                                  disabled={isFullyDispensed || !isEligible}
+                                >
+                                  Dispense (1)
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => handleCustomDispense(it.id, customQuantities[it.id] ?? defaultQty)}
+                                  className="px-3 py-1.5 rounded bg-amber-700 text-white text-xs font-medium hover:bg-amber-800 shrink-0 whitespace-nowrap"
+                                  disabled={isFullyDispensed || !isEligible}
+                                  title="Dispense custom quantity"
+                                >
+                                  Custom Dispense
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => handleSplitOrderPrescription(rx.prescription_id)}
+                                  disabled={splitOrderLoading}
+                                  className="px-3 py-1.5 rounded bg-violet-700 text-white text-xs font-medium hover:bg-violet-800 shrink-0 whitespace-nowrap disabled:opacity-50"
+                                >
+                                  {splitOrderLoading ? "Optimizing..." : "Split-Order"}
+                                </button>
+                              </div>
+                            </div>
                           </div>
-                          <div className="flex items-center gap-2">
-                            <button
-                              type="button"
-                              onClick={() => handleLoadPrescriptionPriceComparison(rx.prescription_id)}
-                              className="px-3 py-1 rounded bg-indigo-700 text-white text-xs font-medium hover:bg-indigo-800"
-                            >
-                              Price & 6M Check
-                            </button>
-                            <button type="button" onClick={() => handlePharmacyReorderV3(rx.prescription_id)} className="px-3 py-1.5 rounded-lg border border-emerald-600 text-emerald-700 text-xs font-medium hover:bg-emerald-50 mr-2">Reorder (6M)</button>
-                        <button
-                              type="button"
-                              onClick={() => handleDispenseItem(it.id)}
-                              className="px-3 py-1 rounded bg-emerald-700 text-white text-xs font-medium hover:bg-emerald-800"
-                            >
-                              Dispense
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => handleSplitOrderPrescription(rx.prescription_id)}
-                              disabled={splitOrderLoading}
-                              className="px-3 py-1 rounded bg-violet-700 text-white text-xs font-medium hover:bg-violet-800 disabled:opacity-50"
-                            >
-                              {splitOrderLoading ? "Optimizing..." : "Split-Order"}
-                            </button>
-                          </div>
-                        </div>
-                      ))}
+                        );
+                      })}
                     </div>
                   ))}
                 </div>
+                {rxRecords.length === 0 && !lookupMobile && (
+                  <p className="text-sm text-slate-500 text-center py-8">Enter a mobile number and click "Search 6M Rx" to find prescriptions.</p>
+                )}
+                {rxRecords.length === 0 && lookupMobile && (
+                  <p className="text-sm text-slate-500 text-center py-8">No 6-month prescriptions found for this mobile number.</p>
+                )}
                 {splitOrderResult && (
                   <div className="p-4 rounded-lg border border-violet-200 bg-violet-50/60 space-y-2 text-sm">
                     <div className="flex items-center justify-between gap-2">
